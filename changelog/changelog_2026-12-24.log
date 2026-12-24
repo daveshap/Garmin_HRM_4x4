@@ -1,0 +1,190 @@
+2026-12-24 — Garmin_HRM_4x4 v1.0.0 Initial Build & Verification
+================================================================
+Target:   Garmin Forerunner 965 (fr965, 454x454 AMOLED, CIQ 5.2, SDK 9.2.0)
+App Name: 4x4 HRM (UUID c7e18f42a9534d80b6127c3e9104d5a2)
+
+Summary of Implementation:
+- Built dual-mode Connect IQ WatchApp (`NORWEGIAN 4x4` + `MAX HR HILL CAL`) gated strictly on external HRM 600 lock + usable SatIQ GPS lock.
+- Both modes record native `Activity.SPORT_RUNNING` (`SUB_SPORT_GENERIC`) `.FIT` activities with automatic lap markers and 4 `FitContributor` fields (`HR % Max`, `Hill Grade`, `Effective 85%+ Time`, `Sustained 3s Peak HR`) so both 4x4 sessions and short 5–10 min Hill Max HR Calibration sessions count toward Garmin Weekly Load, Recovery Time, and VO2 Max.
+- Implemented HR-gated 4:00 work / 3:00 recovery state machine in `IntervalEngine.mc`:
+  * 2s >= 85% HRmax arms/resumes countdown with FR965 `Attention.ToneProfile` R2-D2 chirp + haptic.
+  * < 85% HRmax freezes 4:00 timer and alerts with low descending tone + buzz (every 10s).
+  * > 95% HRmax alerts with sharp high triple-pip while timer keeps running.
+  * 5..1 countdown pips into 3:00 recovery; < 70% HRmax during recovery warns "JOG UP".
+  * Auto-ends and saves after Rep 4's 3:00 recovery (toggleable in `Tune 4x4`).
+- Implemented GPS+Barometer Auto-Hill Max HR Calibration (`MODE_HILL_CAL`):
+  * Auto-detects climbs (>= +3.0% grade & +2.5 m gain) and descents (<= -2.5% / -2.5 m) on any length hill with zero fixed 2:00 timer.
+  * Locks empirical 3-second sustained split-beat-filtered HRmax automatically via in-climb plateau (15s flat HR at maximal uphill push on climb >= 2) or cross-climb repeatability (climb >= 3 within +-2 BPM), persisting to `Application.Storage` ("calibratedMaxHr").
+- Reused proven zero-hijack `HrmManager.mc`, onboard wrist OHR suppression (`SENSOR_ONBOARD_HEARTRATE` + 3.5s watchdog), single-detent touch navigation (68 px / 450 ms), burn-in-safe 48s Max-Awake backlight hold, and 0-Hz post-save radio/GPS shutdown + 2.5s recovery refresh.
+
+Bugs Caught & Fixed During Testing & Blind Visual Audits:
+1. [Unit Test Catch] `IntervalEngine.pushAndGetSustained3sHr()` had an off-by-one increment causing 3s sustained peak HR to require 4 consecutive seconds instead of 3. Fixed to increment before checking `< 3`.
+2. [Blind Visual Audit V1 Catch — Real-World Engine Bug] `IntervalEngine.updateElevationAndGrade()` originally ignored 1-second altitude deltas `<= 0.35 m`, which dropped real running elevation gain (e.g., +8% grade at 3.0 m/s = 0.24 m/s -> showed `GAIN +0 FT`). Replaced with a 1.0 m barometric hysteresis anchor (`mAscentRefAltM`) and added a unit test verifying sub-0.35 m/s climb integration.
+3. [Blind Visual Audit V1 -> V2 Fixes (5/12 -> 11/12)]:
+   - Upgraded active top status bar pills to centered custom 8-bit grayscale HRM (`C`) and GPS satellite (`S`) icons + elapsed clock.
+   - Enlarged cockpit ring to `R=116` and tightened captions (`PUSH TO 159+`, `BPM · TO CREST`) eliminating ring-inner-edge collisions; mapped Hill Cal ring sweep directly to `% of Max HR`; made live HR color context-aware (amber when `<85%` during work/ramp/frozen).
+   - Added dedicated right-side Y-axis scale gutters (`95% / 85% / 70%` on HR charts; `max/mid/min ft` + topo fill + gridlines on Elevation chart) and 5-point binomial smoothing so curves never intersect labels; removed live dot from static saved chart; inset Saved Page 2 chart card cleanly inside circular bezel.
+   - Demoted `HOLD UP · SET MAX` ratchet button to an outlined secondary pill wired to both tap and `onMenu()` (Hold UP), keeping `NEW SESSION` as the sole solid primary CTA.
+4. [Blind Visual Audit V2 -> V3 Polish (11/12 -> 12/12 PASS)]:
+   - Unified Page 3 saved button hierarchy (`HOLD UP · SET MAX 190` / `START · NEW RUN` / `BACK · EXIT`) eliminating redundant CTA/footer wording.
+   - Normalized Saved Page 2 bottom row units (`KCAL` / `RECOVERY HRS`) matching Active Page 3 with safe 4-digit calorie headroom.
+
+Verification:
+- Static audit (`node tools/check_4x4.js`): ALL PASS
+- FR965 Simulator Unit Tests (`--unit-test -w`): 9/9 PASS, 0 warnings
+- Blind Visual Verification across all 12 FR965 screens (V1 -> V2 -> V3): 12/12 PASS
+- Release build (`-r -O 2p -w`): 0 warnings, identical SHA-256 across `bin/Garmin_HRM_4x4.prg` and `source/Garmin_HRM_4x4.prg`.
+
+2. PRE-FIELD CROSS-REPO ENGINEERING LOG AUDIT & 7 REAL-WORLD BUG FIXES
+----------------------------------------------------------------------
+Cross-checked `Garmin_HRM_4x4` line-by-line against all field-test logs from `SkyRingGarmin`,
+`Garmin_HRM_Walk_Hike`, `Garmin_HRM_Breathing_Biofeedback`, and `Garmin_HRM_Mobility`, catching
+and fixing 7 real-world FR965 hardware bugs before first outdoor run:
+1. [CRITICAL — `FourByFourDelegate.mc`] `onBack()` returned `true` during active runs, which on FR965
+   intercepts touchscreen `SWIPE_RIGHT` and would have accidentally PAUSED an active 4x4 run on swipe.
+   Changed `onBack()` to `return false;` and routed physical `KEY_ESC` / `KEY_LAP` cleanly inside `onKey()`.
+2. [CRITICAL — `FourByFourDelegate.mc`] `onNextPage()` / `onPreviousPage()` lacked `mSwipeSuppressedForGesture`
+   and `TOUCH_TURN_COOLDOWN_MS` guards, allowing FR965 vertical swipes to step once in `onDrag()` and a second
+   time in trailing `onNextPage()` (skipping Page 2). Added full drag-suppression + cooldown guards and
+   `KEY_START` alias alongside `KEY_ENTER`.
+3. [CRITICAL — `FourByFourDelegate.mc`] Tapping the top-left Lobby HRM tile fired `reconnectNow(true)` even
+   when already green/connected, risking accidental 15s reconnect drops from sleeve taps. Protected connected
+   tile with a subtle haptic tick (`Tune 4x4 -> Reconnect HRM` still forces a hard cycle anytime).
+4. [CRITICAL — `FourByFourSession.mc`] `onPositionEvent()` overwrote smooth FR965 barometric altitude
+   (`Activity.Info.altitude`, +-0.1m) with raw GPS ellipsoid altitude (`Position.Info.altitude`, +-5-15m jitter),
+   which would trigger phantom flat-ground hill climbs in Auto-Hill Calibration and inflate elevation gain.
+   Gated GPS altitude strictly behind `!mHasBaroAlt` with `Activity.Info.altitude` -> `Sensor.getInfo().altitude`
+   barometric priority.
+5. [CRITICAL — `FourByFourSession.mc`, `IntervalEngine.mc`] `mSystemHr` was not cleared when stale (>6s) and
+   `RR_STALE_MS` was 10s, meaning a mid-rep strap skin-contact loss could freeze an old 169 BPM on screen and
+   keep counting down the 4:00 work timer on a dead sensor. Added strict 6s `mSystemHr` expiry on both sampler
+   and `effectiveHeartRate()` and tightened `RR_STALE_MS` to 3.5s for sprint responsiveness.
+6. [HIGH — `FourByFourSession.mc`] `saveSession()` called `captureSavedSummary(-1)` before `mFitSession.stop()`,
+   missing Garmin's finalized `.FIT` session `averageSpeed`, `calories`, and `averageHeartRate`. Reordered to
+   call `mFitSession.stop()` first, then snapshot, then write session fields and `.save()`.
+7. [HIGH — `FourByFourSession.mc`, `IntervalEngine.mc`] Changed outdoor running default `mKeepAwakeEnabled`
+   from `true` to `false` (`Standard` wrist-raise wake) and prevented `Max Awake` cooldown reset from waking
+   an arm-down `DISPLAY_OFF` watch every 5s during outdoor runs; also added warm `Position.getInfo()` GPS
+   pickup on launch and broadened Auto-Hill plateau guard (`0.84 * maxHr`, `>= 6.0 m` climb gain) so shorter
+   neighborhood hills and overestimated watch-profile Max HRs lock reliably.
+
+Re-Verification:
+- Static audit (`node tools/check_4x4.js`): ALL PASS (including 4 new permanent guards for `onBack()`,
+  `onNextPage()`/`onPreviousPage()`, barometric altitude protection, and `stop()`-before-snapshot).
+- FR965 Simulator Unit Tests (`--unit-test -w`): 10/10 PASS, 0 warnings.
+- Freshly rebuilt release `.prg` (`-r -O 2p -w`, 0 warnings) copied to both `bin/` and `source/` with matching SHA-256.
+
+3. 10-AGENT BLIND ADVERSARIAL AUDIT & FIELD-HARDENING RELEASE
+-------------------------------------------------------------
+Ran 10 independent blind audit & research agents across SDK/API compliance, 4x4 interval logic,
+Auto-Hill kinematics, HRM/R-R biosignal filtering, FIT/Garmin Connect recording, FR965 input/UX,
+audio/haptics, power/reliability, UI edge-state geometry, and adversarial QA. Fixed all findings:
+1. [SDK / FIT / Garmin Connect]
+   - Added `resources/fitcontributions/fitcontributions.xml` (`id="0..3"`), shortened Hill Cal session
+     name to `"Max HR Hill Cal"` (15 chars), wrapped each `createField()` individually, updated
+     `MESG_TYPE_SESSION` continuously + finalized BEFORE `.stop()`, moved `.stop()` BEFORE
+     `captureSavedSummary()`, checked `.save()` boolean return (`:fitSaved`), and added 2.5s/5s/8s
+     post-save recovery polling.
+   - Added CIQ 5.2 `onInactive()` / `onActive()` lifecycle hooks in `FourByFourApp.mc`.
+   - Guarded `getVectorFont()` (`RobotoCondensedBold`/`BionicBold`), single-key `Storage` & `UserProfile`
+     calls, and `BLE` scan callbacks (`handleBleScanResults` / `scanAdvertisesHr` + `onScanStateChange`).
+2. [HRM / R-R Biosignal & Power]
+   - Eliminated Layer 1 R-R `1/2x`/`1/3x` harmonic deadlock (`mRecentCount >= 3`, max 2 consecutive
+     recombines, closed `[0.74, 0.76)` dead-zone, 3s `>25%` strap-divergence auto-reset, pre-allocated
+     5-slot sort scratch, time-normalized IIR, `RR_MIN_MS = 260`), plus `nowMs` freshness check.
+   - Reset `HrmManager` state on `stopListening()`, added bound-strap foreign-HRM rejection + tighter
+     RSSI (`-80/-85 dBm`), 30s passive BLE timeout, Secure-BLE external proof heartbeat, removed
+     timestamp laundering, and routed drop/reconnect events through session arbitration.
+   - Checked `Sensor.disableSensorType(SENSOR_ONBOARD_HEARTRATE)` return boolean, restored OHR before
+     sensor clear, added fresh-only symmetric system HR sanitizer (5s jump grace), fixed `DISPLAY_OFF`
+     keep-awake deadlock, and reset GPS quality in `disableGps()`.
+3. [4x4 Logic & Auto-Hill Kinematics]
+   - Enforced strict no-cheat `4:00` work laps, 2s resume debounce, strap-loss freeze without false
+     `TOO LOW` spam, Rep 4 silent cooldown, `ST_COMPLETE` open cooldown timer, and aligned
+     `ceil(85%/70%)`/`floor(95%)` thresholds with `pctOfMax()`.
+   - Rebuilt Auto-Hill calibration with per-tick baro priority (`Activity` -> `Sensor` -> stale-baro GPS),
+     4 m/s DEM jump clamp (`>= 25 m` re-anchor), 5s grade window, stationary grade decay, VAM tree-canopy
+     fallback, 8s post-crest HR overshoot window, 12s flat-ridge exit, `flushActiveClimbOnSave()`,
+     resetting ceiling plateau counter, validated-climb-only lock, and safe save-time Storage commit/rollback.
+4. [Audio/Haptics, Input & Edge-State UI]
+   - Added 3-mode audio (`Piezo` `1950–4200 Hz` resonance + `Attention.TONE_*` fallback / `System-BT` for
+     Bluetooth earbuds / `Vibe Only`), removed invalid `ToneProfile(0, 45)`, and redesigned all haptics
+     into orthogonal ERM pulse-count/duration patterns (`<= 7` entries, `>= 85 ms` ON / `>= 110 ms` OFF).
+   - Added `onKeyPressed()` hardware-key disambiguation (`SWIPE_RIGHT` pages back, physical `BACK` jumps
+     to Page 1 Cockpit), time-bounded `280 ms` drag suppression, `START` immediate resume from pause,
+     `Hold UP` live non-pausing `Run Options` menu, and strictly bounded Lobby/Saved touch hitboxes.
+   - Moved `PAUSED` into top-right header pill + `START · RESUME` footer, upgraded `DROP!` to high-contrast
+     solid red pill, added dynamic 4-5 digit elevation right gutter + seam-free single-pass 2px topo fill,
+     clamped HR Y-axis labels, rendered `ST_COMPLETE` / `NO HR` / Hill Cal locked (`STOP · SAVE` footer) /
+     Hill Cal AOD / compact Saved Page 3 cleanly.
+
+Final Verification:
+- Static & binary audit (`node tools/check_4x4.js`): 28/28 PASS
+- FR965 Simulator Unit Tests (`--unit-test -w`): 12/12 PASS, 0 warnings
+- Release build (`-r -O 2p -w`): 0 warnings, identical SHA-256 across `bin/Garmin_HRM_4x4.prg` and `source/Garmin_HRM_4x4.prg`.
+
+4. FIRST OUTDOOR FR965 FIELD TEST FIXES (TYPOGRAPHY, PHONE VOICE CALLOUTS, CLIMB #2 TURNAROUND)
+-----------------------------------------------------------------------------------------------
+Fixed the exact 3 issues observed on first outdoor FR965 field test:
+1. [UI / Running Legibility — `FourByFourView.mc`, `FourByFourDelegate.mc`]
+   - Replaced all small `20px`/`22px` fonts and cramped 3-column decks with the proven Walk/Hike
+     fighter-pilot avionics typography scale (`128px / 104px / 76px / 60px / 44px / 34px / 26px Bold`
+     hard floor; zero fonts `< 26px` and zero `FONT_XTINY`, enforced permanently by `tools/check_4x4.js`).
+   - Replaced the cramped center ring with a full-width horizontal progress gauge (`336x12px`),
+     opening the full `454x454` screen for `44px` Bold state banners, `128px` Bold center heroes
+     (countdown / `[179 HR BPM]` lockup), and `76px` Bold 2-column telemetry splits across Active and Saved screens.
+2. [Silence Phone Voice Prompts — `FourByFourSession.mc`]
+   - Removed automatic `mFitSession.addLap()` calls, which triggered Garmin Connect Mobile's voice
+     Audio Prompts ("Lap 1", "Lap 2") over the phone speaker. Native `SPORT_RUNNING` 1-Hz HR + GPS
+     `.FIT` recording remains 100% intact for Weekly Load, Recovery Time, and VO2 Max. Enforced
+     permanently by `tools/check_4x4.js`.
+3. [Instant Climb #2+ Bottom V-Turnaround Detection — `IntervalEngine.mc`, `IntervalAndHillTests.mc`]
+   - Fixed 3 compounding bugs delaying repeat uphill detection after a downhill jog:
+     (a) `mFlatCruiseSec` previously counted during negative downhill grades (`grade < 1.5%`) and reset
+         `mValleyAltM = alt` mid-climb right after turning around at the bottom; restricted strictly to
+         genuine flat cruise (`-1.2% < grade < +1.2%` with non-rising altitude).
+     (b) Added valley-anchored `(mValleyAltM, mValleyDistM)` post-turnaround grade + fast 2s local
+         grade/VAM so pre-turnaround downhill history never cancels out post-turnaround uphill climb.
+     (c) Tightened repeat-climb bottom entry (`>= 0.75m` from valley floor, `2s` rise confirmation) and
+         crest turnaround detection, verified by `testSecondClimbVTurnaroundDetectsWithinFourSeconds`
+         (detects Climb #2 within `<= 4s` of bottom turnaround).
+
+5. HILL CALIBRATION FIELD FIXES & 15-SECOND SUSTAINED HRMAX WINDOW
+------------------------------------------------------------------
+Fixed the 3 interconnected Hill Calibration bugs observed on field test #2 and upgraded the
+sustained Max HR estimator from 3s to an exercise-physiology-backed 15-second rolling mean:
+1. [Root Cause of Premature Lock + Frozen Screen + `HILLS 0`]
+   - `IntervalEngine.stepHillCalibration()` previously contained a `singleRampPlateau` branch that
+     locked `mCalLocked = true` mid-climb on Hill #1 (`mValidClimbs == 0`), followed on the next tick
+     by `if (mCalLocked) { return cue; }` (killing all crest/descent/hill-count tracking permanently)
+     while `FourByFourView.drawHillCalCockpit()` permanently overrode the banner to `"MAX LOCKED!"`
+     whenever `locked == true`, and `finalizePendingClimb()` / `flushActiveClimbOnSave()` aborted early
+     when `mCalLocked == true`—leaving `HILLS` stuck at `0`.
+2. [Fixes — `IntervalEngine.mc`, `FourByFourView.mc`, `strings.xml`, `IntervalAndHillTests.mc`]
+   - Upgraded sustained Max HR tracking from a 3-second minimum to a **15-second consecutive rolling
+     ECG mean (`PEAK_WIN_SEC = 15`, ~45 beats)**, filtering out transient 3s sinus/R-R spikes without
+     the 3–6 BPM ramp-dilution clipping caused by 30-second block averages on 1–2 min hill repeats.
+   - Removed ALL arbitrary hill-count / plateau / lock guardrails (`mCalLocked`, `>= 2 hills`, `+-2 BPM`,
+     `singleRampPlateau`): `HILL MAX HR` is now a pure open-ended hill detector. Run 1 hill, 2 hills, or
+     as many hills as desired—every climb (`>= 6s` & `>= 2.0m`) increments `HILLS`, transitions cleanly
+     between `CLIMB #N!` and `JOG DOWN`, chirps when cresting a hill with a new 15-second sustained high,
+     and saves the session's highest 15-second sustained Max HR when you stop and save.
+
+6. 4-PHASE RELATIVE HILL DETECTOR & GIANT BINARY MAX HR UPDATE PROMPT
+---------------------------------------------------------------------
+1. [4-Phase Relative Terrain State Machine — `IntervalEngine.mc`, `FourByFourView.mc`]
+   - Upgraded hill tracking to 4 explicit slope-regime phases: `AT BOTTOM` (`CAL_BOTTOM`) ->
+     `ASCEND #N` (`CAL_ASCENDING`) -> `AT THE TOP` (`CAL_TOP`) -> `DESCENDING` (`CAL_DESCENDING`).
+   - Uses local slope derivatives + rolling local extrema rather than fixed elevation floors, handling
+     up-and-over hills where the far-side bottom sits at a completely different elevation than the start,
+     out-and-back V-turnarounds, and stepped climbs.
+   - Stays in `AT THE TOP` across rounded summits/plateaus until descent begins, and evaluates a single
+     5-second post-crest cardiac-lag chirp (`CUE_R2D2_LOCK_IN` / `CUE_CLIMB_BANKED`) so post-summit HR
+     lag is captured cleanly with zero mid-climb multi-buzzing, plus live green `NEW MAX!` badge when
+     beating saved Max HR.
+2. [Giant Blocky Binary Choice on After-Action Summary — `FourByFourSession.mc`, `FourByFourView.mc`, `FourByFourDelegate.mc`]
+   - Replaced silent auto-overwrite with an explicit full-screen giant binary choice on Summary Page 3
+     (`UPDATE MAX HR? / <OLD> -> <NEW> BPM` with two `320x98px` `44px Bold` blocky buttons:
+     `SET MAX <NEW>` and `KEEP <OLD>`), supporting both upward and downward recalibration (e.g. `177 -> 174`
+     or `177 -> 180`). Physical `BACK` from Pages 1–2 jumps to the choice screen first so a calibration
+     cannot be accidentally exited without choosing.

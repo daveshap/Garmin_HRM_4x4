@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.bat text=crlf
+*.ps1 text=crlf
+*.png binary

@@ -1,0 +1,4 @@
+<fonts>
+    <!-- Text uses Garmin native vector fonts; only 8-bit grayscale icon glyphs are bundled. -->
+    <font id="F_icons24" filename="icons24.fnt" antialias="true" />
+</fonts>

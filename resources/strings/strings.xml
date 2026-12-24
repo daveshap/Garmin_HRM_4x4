@@ -1,0 +1,18 @@
+<strings>
+    <string id="AppName">4x4 HRM</string>
+
+    <string id="MenuResume">Resume</string>
+    <string id="MenuSave">Save Run</string>
+    <string id="MenuReconnect">Reconnect HRM</string>
+    <string id="MenuClearStrap">Forget Saved HRM</string>
+    <string id="MenuDiscard">Discard</string>
+    <string id="ConfirmDiscard">Discard 4x4 run?</string>
+
+    <string id="FitPctMaxLabel">HR % Max</string>
+    <string id="FitPctUnits">%</string>
+    <string id="FitZoneSecLabel">Effective 85%+ Time</string>
+    <string id="FitSecUnits">s</string>
+    <string id="FitPeak3sLabel">Sustained 15s Peak HR</string>
+    <string id="FitBpmUnits">bpm</string>
+    <string id="FitGradeLabel">Hill Grade</string>
+</strings>
