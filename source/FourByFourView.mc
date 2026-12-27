@@ -137,6 +137,8 @@ class FourByFourView extends WatchUi.View {
                 drawCockpitPage(dc);
             } else if (pg == FourByFourSession.PAGE_HR_TREND) {
                 drawHrBandPage(dc);
+            } else if (pg == FourByFourSession.PAGE_STAMINA) {
+                drawStaminaPage(dc);
             } else {
                 drawRunElevPage(dc);
             }
@@ -160,9 +162,14 @@ class FourByFourView extends WatchUi.View {
         var ph = mSession.phase();
         if (ph == FourByFourSession.PHASE_SAVED) {
             var sum = mSession.savedSummary();
-            var isCal = (sumInt(sum, :mode, 0) == IntervalEngine.MODE_HILL_CAL);
+            var savedMode = sumInt(sum, :mode, 0);
+            var isCal = (savedMode == IntervalEngine.MODE_HILL_CAL);
+            var isHills = (savedMode == IntervalEngine.MODE_HILL_INTERVALS);
             var autoSaved = sumBool(sum, :calAutoApplied, false);
-            var title = isCal ? (autoSaved ? "MAX HR SAVED" : "HILL SAVED") : "4x4 SAVED";
+            var hillsDone = sumBool(sum, :hillGoalDone, false);
+            var title = isCal
+                ? (autoSaved ? "MAX HR SAVED" : "HILL SAVED")
+                : (isHills ? (hillsDone ? "HILLS DONE" : "HILLS SAVED") : "4x4 SAVED");
             dc.setColor((!isCal || autoSaved) ? Pal.AOD_GREEN : Pal.AOD_AMBER, Graphics.COLOR_TRANSPARENT);
             dc.drawText(CX + ox, 134 + oy, fB34, title, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
@@ -207,6 +214,36 @@ class FourByFourView extends WatchUi.View {
                 topCol = Pal.AOD_AMBER;
             }
             heroTxt = (hr != null) ? (hr as Number).toString() : "--";
+        } else if (mSession.mode() == IntervalEngine.MODE_HILL_INTERVALS) {
+            if (eng.isHillGoalReached()) {
+                topTxt = "GOAL DONE";
+                topCol = Pal.AOD_GREEN;
+                heroTxt = Fmt.timerMS(eng.totalZoneWorkSec());
+            } else if (eng.isHrLostActive()) {
+                topTxt = "NO HRM";
+                topCol = Pal.AOD_RED;
+                heroTxt = Fmt.timerMS(eng.totalZoneWorkSec());
+            } else if (eng.isTooHighActive()) {
+                topTxt = "EASE " + eng.workHighBpm().toString();
+                topCol = Pal.AOD_RED;
+                heroTxt = Fmt.timerMS(eng.totalZoneWorkSec());
+            } else if (eng.isHill80Reached()) {
+                topTxt = "16M OK · 60%+";
+                topCol = Pal.AOD_CYAN;
+                heroTxt = Fmt.timerMS(eng.totalAbove60Sec());
+            } else if (hr != null && (hr as Number) >= eng.hillWorkLowBpm()) {
+                topTxt = "80%+ WORK";
+                topCol = Pal.AOD_GREEN;
+                heroTxt = Fmt.timerMS(eng.totalZoneWorkSec());
+            } else if (eng.calState() == IntervalEngine.CAL_ASCENDING) {
+                topTxt = "PUSH " + eng.hillWorkLowBpm().toString() + "+";
+                topCol = Pal.AOD_AMBER;
+                heroTxt = Fmt.timerMS(eng.totalZoneWorkSec());
+            } else {
+                topTxt = eng.isTooLowRestActive() ? "JOG UP" : "60%+ HILL";
+                topCol = eng.isTooLowRestActive() ? Pal.AOD_AMBER : Pal.AOD_CYAN;
+                heroTxt = Fmt.timerMS(eng.totalZoneWorkSec());
+            }
         } else {
             var st = eng.state();
             if (st == IntervalEngine.ST_COMPLETE) {
@@ -214,19 +251,28 @@ class FourByFourView extends WatchUi.View {
                 topCol = Pal.AOD_GREEN;
                 heroTxt = Fmt.timerMS(mSession.activeSeconds());
             } else if (st == IntervalEngine.ST_WORK_RUNNING) {
-                topTxt = eng.isTooHighActive() ? ("R" + eng.rep().toString() + " · HIGH") : ("R" + eng.rep().toString() + "/4 · WORK");
-                topCol = eng.isTooHighActive() ? Pal.AOD_RED : Pal.AOD_GREEN;
+                var inZoneNow = (hr != null && (hr as Number) >= eng.workLowBpm());
+                if (eng.isTooHighActive()) {
+                    topTxt = "R" + eng.rep().toString() + " · HIGH";
+                    topCol = Pal.AOD_RED;
+                } else if (inZoneNow) {
+                    topTxt = "R" + eng.rep().toString() + "/4 · ZONE";
+                    topCol = Pal.AOD_GREEN;
+                } else {
+                    topTxt = "R" + eng.rep().toString() + "/4 · RAMP";
+                    topCol = Pal.AOD_AMBER;
+                }
                 heroTxt = Fmt.timerMS(eng.workRemainingSec());
             } else if (st == IntervalEngine.ST_WORK_FROZEN) {
-                topTxt = eng.isHrLostActive() ? "NO HRM" : ("R" + eng.rep().toString() + " · LOW");
-                topCol = eng.isHrLostActive() ? Pal.AOD_RED : Pal.AOD_AMBER;
+                topTxt = "NO HRM";
+                topCol = Pal.AOD_RED;
                 heroTxt = Fmt.timerMS(eng.workRemainingSec());
             } else if (st == IntervalEngine.ST_REST) {
                 topTxt = eng.isTooLowRestActive() ? "JOG UP" : ("R" + eng.rep().toString() + "/4 · REST");
                 topCol = eng.isTooLowRestActive() ? Pal.AOD_AMBER : Pal.AOD_CYAN;
                 heroTxt = Fmt.timerMS(eng.restRemainingSec());
             } else {
-                topTxt = "R" + eng.rep().toString() + " · RAMP";
+                topTxt = "R" + eng.rep().toString() + " · RUN GO";
                 topCol = Pal.AOD_AMBER;
                 heroTxt = Fmt.timerMS(eng.workRemainingSec());
             }
@@ -282,8 +328,9 @@ class FourByFourView extends WatchUi.View {
 
         // 2. Clean 2-Line Mode Card: x=46..408 (w=362), y=144..258 (h=114, r=22)
         var mode = mSession.mode();
-        var isHill = (mode == IntervalEngine.MODE_HILL_CAL);
-        var cardAccent = isHill ? Pal.REST_CYAN : Pal.ZONE_OK;
+        var isHillCal = (mode == IntervalEngine.MODE_HILL_CAL);
+        var isHillInt = (mode == IntervalEngine.MODE_HILL_INTERVALS);
+        var cardAccent = isHillCal ? Pal.REST_CYAN : (isHillInt ? Pal.HR_CORAL : Pal.ZONE_OK);
 
         dc.setColor(Pal.CARD, Pal.CARD);
         dc.fillRoundedRectangle(46, 144, 362, 114, 22);
@@ -295,15 +342,18 @@ class FourByFourView extends WatchUi.View {
         dc.drawText(66, 201, fB44, "<", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.drawText(388, 201, fB44, ">", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
-        var modeTitle = isHill ? "HILL MAX HR" : "NORWEGIAN 4x4";
-        var modeSub = isHill
-            ? "AUTO HILL LAPS"
-            : (mSession.engine.workLowBpm().toString() + "-" + mSession.engine.workHighBpm().toString() + " BPM");
+        var modeTitle = isHillCal ? "HILL MAX HR" : (isHillInt ? "HILL INTERVALS" : "NORWEGIAN 4x4");
+        var modeSub = isHillCal
+            ? "AUTO HILL CAL"
+            : (isHillInt
+                ? "16M 80%+ · 25M 60%"
+                : (mSession.engine.workLowBpm().toString() + "-" + mSession.engine.workHighBpm().toString() + " BPM"));
+        var subFont = (dc.getTextWidthInPixels(modeSub, fB34) <= 276) ? fB34 : fB26;
 
         dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 178, fitBannerFont(dc, modeTitle, 290), modeTitle, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(CX, 178, fitBannerFont(dc, modeTitle, 286), modeTitle, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor(cardAccent, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 226, fB34, modeSub, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(CX, 226, subFont, modeSub, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
         // 3. Two Bold Quick-Tap Option Pills: y=268..318 (h=50)
         var maxLabel = "MAX " + mSession.maxHr().toString();
@@ -316,7 +366,7 @@ class FourByFourView extends WatchUi.View {
 
         // 4. Big Primary Start CTA Pill: x=89..365 (w=276), y=328..404 (h=76, r=38)
         var ready = hrmOk && gpsOk;
-        var ctaText = isHill ? "START HILL" : "START 4x4";
+        var ctaText = isHillCal ? "START CAL" : (isHillInt ? "START HILLS" : "START 4x4");
         if (ready) {
             dc.setColor(Pal.ZONE_OK, Pal.ZONE_OK);
             dc.fillRoundedRectangle(89, 328, 276, 76, 38);
@@ -392,8 +442,9 @@ class FourByFourView extends WatchUi.View {
     // --- Shared Bold 26px Top Status Pills (y = 46..82, max radius 209.7px -> 8.3px clear of R=222 outer arc!) ---
 
     private function drawActiveHeader(dc as Dc, activePage as Number) as Void {
+        var midDot = (FourByFourSession.PAGE_COUNT - 1).toFloat() * 0.5f;
         for (var i = 0; i < FourByFourSession.PAGE_COUNT; i++) {
-            var dx = CX + (i - 1) * 18;
+            var dx = CX + Fmt.round((i.toFloat() - midDot) * 16.0f);
             if (i == activePage) {
                 dc.setColor(Pal.INK, Pal.INK);
                 dc.fillCircle(dx, 25, 4);
@@ -466,8 +517,11 @@ class FourByFourView extends WatchUi.View {
     // --- Active Page 1/3: Full-Screen Outer-Perimeter Cockpit (128px Hero + 76px 2-Column Split) ---
 
     private function drawCockpitPage(dc as Dc) as Void {
-        if (mSession.mode() == IntervalEngine.MODE_HILL_CAL) {
+        var md = mSession.mode();
+        if (md == IntervalEngine.MODE_HILL_CAL) {
             drawHillCalCockpit(dc);
+        } else if (md == IntervalEngine.MODE_HILL_INTERVALS) {
+            drawHillIntervalsCockpit(dc);
         } else {
             drawFourByFourCockpit(dc);
         }
@@ -482,41 +536,47 @@ class FourByFourView extends WatchUi.View {
 
         var ringCol = Pal.WARN_AMB;
         var heroCol = Pal.INK;
-        var bannerTxt = "R" + eng.rep().toString() + "/4 · PUSH " + eng.workLowBpm().toString() + "+";
+        var bannerTxt = "R" + eng.rep().toString() + "/4 · RUN TO GO";
         var heroTxt = Fmt.timerMS(eng.workRemainingSec());
         var frac = 0.0f;
 
-        if (st == IntervalEngine.ST_RAMP_UP) {
+        if (st == IntervalEngine.ST_WAIT_STRIDE) {
             ringCol = Pal.WARN_AMB;
             heroCol = Pal.WARN_AMB;
-            var curHr = (hr != null) ? (hr as Number).toFloat() : 0.0f;
-            var lo = eng.restLowBpm().toFloat();
-            var hi = eng.workLowBpm().toFloat();
-            frac = (hi > lo) ? Fmt.clampFloat((curHr - lo) / (hi - lo), 0.06f, 0.95f) : 0.15f;
+            var sc = eng.strideConfirmSec();
+            frac = (sc > 0)
+                ? Fmt.clampFloat(sc.toFloat() / IntervalEngine.STRIDE_CONFIRM_SEC.toFloat(), 0.20f, 0.95f)
+                : 0.08f;
+            bannerTxt = (sc > 0)
+                ? ("R" + eng.rep().toString() + "/4 · STRIDE " + sc.toString() + "S")
+                : ("R" + eng.rep().toString() + "/4 · RUN TO GO");
         } else if (st == IntervalEngine.ST_WORK_RUNNING) {
             var elapsedW = IntervalEngine.WORK_DURATION_SEC - eng.workRemainingSec();
             frac = Fmt.clampFloat(elapsedW.toFloat() / IntervalEngine.WORK_DURATION_SEC.toFloat(), 0.03f, 1.0f);
+            var inZone = (hr != null && (hr as Number) >= eng.workLowBpm());
             if (eng.isTooHighActive()) {
                 ringCol = Pal.HIGH_RED;
                 heroCol = Pal.HIGH_RED;
                 bannerTxt = "R" + eng.rep().toString() + "/4 · EASE " + eng.workHighBpm().toString();
-            } else {
+            } else if (inZone) {
                 ringCol = Pal.ZONE_OK;
                 heroCol = Pal.INK;
-                bannerTxt = "R" + eng.rep().toString() + "/4 · WORK";
+                bannerTxt = "R" + eng.rep().toString() + "/4 · IN ZONE";
+            } else if (eng.isBelowWorkWarnActive()) {
+                ringCol = Pal.WARN_AMB;
+                heroCol = Pal.WARN_AMB;
+                bannerTxt = "R" + eng.rep().toString() + "/4 · PUSH " + eng.workLowBpm().toString() + "+";
+            } else {
+                ringCol = Pal.WARN_AMB;
+                heroCol = Pal.INK;
+                bannerTxt = "R" + eng.rep().toString() + "/4 · RAMP " + eng.workLowBpm().toString() + "+";
             }
         } else if (st == IntervalEngine.ST_WORK_FROZEN) {
             var elapsedF = IntervalEngine.WORK_DURATION_SEC - eng.workRemainingSec();
             frac = Fmt.clampFloat(elapsedF.toFloat() / IntervalEngine.WORK_DURATION_SEC.toFloat(), 0.04f, 1.0f);
-            if (eng.isHrLostActive()) {
-                ringCol = Pal.HIGH_RED;
-                heroCol = Pal.HIGH_RED;
-                bannerTxt = "R" + eng.rep().toString() + "/4 · NO HRM!";
-            } else {
-                ringCol = Pal.WARN_AMB;
-                heroCol = Pal.WARN_AMB;
-                bannerTxt = "R" + eng.rep().toString() + "/4 · PUSH " + eng.workLowBpm().toString() + "+";
-            }
+            ringCol = Pal.HIGH_RED;
+            heroCol = Pal.HIGH_RED;
+            bannerTxt = "R" + eng.rep().toString() + "/4 · NO HRM!";
         } else if (st == IntervalEngine.ST_REST) {
             var elapsedR = IntervalEngine.REST_DURATION_SEC - eng.restRemainingSec();
             frac = Fmt.clampFloat(elapsedR.toFloat() / IntervalEngine.REST_DURATION_SEC.toFloat(), 0.03f, 1.0f);
@@ -615,6 +675,96 @@ class FourByFourView extends WatchUi.View {
         drawBigSplitCell(dc, 316, 282, 342, pkLbl, pkStr, isNewHigh ? Pal.ZONE_OK : Pal.INK);
     }
 
+    private function drawHillIntervalsCockpit(dc as Dc) as Void {
+        var eng = mSession.engine;
+        var hr = mSession.effectiveHeartRate();
+        var pct = eng.pctOfMax(hr);
+        var cst = eng.calState();
+        var z80 = eng.totalZoneWorkSec();
+        var z60 = eng.totalAbove60Sec();
+        var inWork = (hr != null && (hr as Number) >= eng.hillWorkLowBpm());
+        var in60 = (hr != null && (hr as Number) >= eng.restLowBpm());
+
+        var ringCol = Pal.WARN_AMB;
+        var bannerTxt = "BOTTOM · GO " + eng.hillWorkLowBpm().toString() + "+";
+
+        if (eng.isHrLostActive()) {
+            ringCol = Pal.HIGH_RED;
+            bannerTxt = "NO HRM · SYNC";
+        } else if (eng.isTooHighActive()) {
+            ringCol = Pal.HIGH_RED;
+            bannerTxt = "HIGH · EASE " + eng.workHighBpm().toString();
+        } else if (eng.isHillGoalReached()) {
+            ringCol = Pal.ZONE_OK;
+            bannerTxt = "GOAL DONE · COOL";
+        } else if (eng.isHill80Reached()) {
+            if (eng.isTooLowRestActive()) {
+                ringCol = Pal.WARN_AMB;
+                bannerTxt = "JOG " + eng.restLowBpm().toString() + "+ · 25M";
+            } else {
+                ringCol = Pal.REST_CYAN;
+                bannerTxt = "16M OK · CRUISE";
+            }
+        } else if (inWork) {
+            ringCol = Pal.ZONE_OK;
+            if (cst == IntervalEngine.CAL_ASCENDING) {
+                bannerTxt = "CLIMB #" + eng.attemptedClimbs().toString() + " · 80%+";
+            } else if (cst == IntervalEngine.CAL_TOP) {
+                bannerTxt = "AT TOP · 80%+";
+            } else {
+                bannerTxt = "IN ZONE · 80%+";
+            }
+        } else if (cst == IntervalEngine.CAL_ASCENDING) {
+            ringCol = Pal.WARN_AMB;
+            bannerTxt = "CLIMB #" + eng.attemptedClimbs().toString() + " · " + eng.hillWorkLowBpm().toString() + "+";
+        } else if (cst == IntervalEngine.CAL_TOP) {
+            ringCol = Pal.REST_CYAN;
+            bannerTxt = "AT THE TOP";
+        } else if (eng.isTooLowRestActive()) {
+            ringCol = Pal.WARN_AMB;
+            bannerTxt = "LOW · JOG " + eng.restLowBpm().toString() + "+";
+        } else if (cst == IntervalEngine.CAL_DESCENDING) {
+            ringCol = in60 ? Pal.REST_CYAN : Pal.WARN_AMB;
+            bannerTxt = in60 ? "DESCEND · 60%+" : "DESCENDING";
+        } else {
+            ringCol = in60 ? Pal.REST_CYAN : Pal.WARN_AMB;
+            bannerTxt = in60
+                ? ("BOTTOM · GO " + eng.hillWorkLowBpm().toString() + "+")
+                : ("WARM UP " + eng.restLowBpm().toString() + "+");
+        }
+
+        dc.setColor(ringCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(CX, 108, fitBannerFont(dc, bannerTxt, 336), bannerTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var hrStr = (hr != null) ? (hr as Number).toString() : "--";
+        var pctTop = (pct != null) ? ((pct as Number).toString() + "%") : "HR";
+        var hrW = dc.getTextWidthInPixels(hrStr, fB128);
+        var topW = dc.getTextWidthInPixels(pctTop, fB26);
+        var botW = dc.getTextWidthInPixels("BPM", fB26);
+        var unitW = (topW > botW) ? topW : botW;
+        var lockX = CX - ((hrW + 12 + unitW) / 2);
+        var hrCol = colorForLiveHr(hr);
+
+        dc.setColor(hrCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(lockX, 184, fB128, hrStr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(ringCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(lockX + hrW + 12, 166, fB26, pctTop, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Pal.LABEL, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(lockX + hrW + 12, 198, fB26, "BPM", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var frac80 = Fmt.clampFloat(z80.toFloat() / IntervalEngine.HILL_TARGET_80_SEC.toFloat(), 0.0f, 1.0f);
+        var frac60 = Fmt.clampFloat(z60.toFloat() / IntervalEngine.HILL_TARGET_60_SEC.toFloat(), 0.0f, 1.0f);
+        var frac = Fmt.clampFloat(0.5f * frac80 + 0.5f * frac60, 0.04f, 1.0f);
+        drawHorizontalGauge(dc, CX - 168, 246, 336, 12, frac, ringCol);
+        drawVDivider(dc, CX, 268, 384);
+
+        var col80 = (eng.isHill80Reached() || inWork) ? Pal.ZONE_OK : Pal.INK;
+        var col60 = eng.isHillGoalReached() ? Pal.ZONE_OK : (in60 ? Pal.REST_CYAN : Pal.INK);
+
+        drawBigSplitCell(dc, 138, 282, 342, "80% / 16M", Fmt.timerMS(z80), col80);
+        drawBigSplitCell(dc, 316, 282, 342, "60% / 25M", Fmt.timerMS(z60), col60);
+    }
+
     private function drawBigSplitCell(
         dc as Dc,
         cx as Number,
@@ -652,11 +802,12 @@ class FourByFourView extends WatchUi.View {
         }
     }
 
-    // --- Active Page 2/3: Smooth HR Curve over Shaded 85-95% Band + Giant 2-Column Split ---
+    // --- Active Page 2/3: Smooth HR Curve over Shaded 85-95% (or 80-95% Hill Intervals) Band + Giant 2-Column Split ---
 
     private function drawHrBandPage(dc as Dc) as Void {
+        var md = mSession.mode();
         drawActiveHeader(dc, FourByFourSession.PAGE_HR_TREND);
-        drawHrBandCard(dc, 50, 88, 354, 158, true, mSession.maxHr());
+        drawHrBandCard(dc, 50, 88, 354, 158, true, mSession.maxHr(), md == IntervalEngine.MODE_HILL_INTERVALS);
 
         drawHDivider(dc, 256, 172);
         drawVDivider(dc, CX, 266, 382);
@@ -665,11 +816,12 @@ class FourByFourView extends WatchUi.View {
         var pk3 = eng.sustainedPeakHr();
         var pkStr = (pk3 != null) ? (pk3 as Number).toString() : "--";
 
-        if (mSession.mode() == IntervalEngine.MODE_HILL_CAL) {
+        if (md == IntervalEngine.MODE_HILL_CAL) {
             var avg = eng.avgSessionBpm();
             drawBigSplitCell(dc, 138, 280, 340, "AVG HR", (avg != null) ? (avg as Number).toString() : "--", Pal.INK);
         } else {
-            drawBigSplitCell(dc, 138, 280, 340, "85%+ TIME", Fmt.timerMS(eng.totalZoneWorkSec()), Pal.ZONE_OK);
+            var zLbl = (md == IntervalEngine.MODE_HILL_INTERVALS) ? "80%+ TIME" : "85%+ TIME";
+            drawBigSplitCell(dc, 138, 280, 340, zLbl, Fmt.timerMS(eng.totalZoneWorkSec()), Pal.ZONE_OK);
         }
         drawBigSplitCell(dc, 316, 280, 340, "PEAK 15S", pkStr, Pal.HR_CORAL);
     }
@@ -681,7 +833,8 @@ class FourByFourView extends WatchUi.View {
         w as Number,
         h as Number,
         showLive as Boolean,
-        anchorMaxHr as Number
+        anchorMaxHr as Number,
+        use80Floor as Boolean
     ) as Void {
         dc.setColor(Pal.CARD, Pal.CARD);
         dc.fillRoundedRectangle(x, y, w, h, 16);
@@ -690,7 +843,9 @@ class FourByFourView extends WatchUi.View {
         dc.drawRoundedRectangle(x, y, w, h, 16);
         dc.setPenWidth(1);
 
-        var workLo = IntervalEngine.workLowForMax(anchorMaxHr);
+        var workLo = use80Floor
+            ? IntervalEngine.hillWorkLowForMax(anchorMaxHr)
+            : IntervalEngine.workLowForMax(anchorMaxHr);
         var workHi = IntervalEngine.workHighForMax(anchorMaxHr);
         var restLo = IntervalEngine.restLowForMax(anchorMaxHr);
 
@@ -759,14 +914,165 @@ class FourByFourView extends WatchUi.View {
         plotScaledBuffer(dc, mSession.hrSeries, plotX, plotY, plotW, plotH, lo, span, Pal.HR_CORAL, 0, showLive);
     }
 
-    // --- Active Page 3/3: Smooth Elevation Curve + Giant 2-Column Split (GAIN FT | MILES) ---
+    // --- Active Page 3/4: Video-Game Stamina / RPM Overexertion Gauge (DFA A1 + BR / MIN) ---
+
+    private function staminaColorForPct(stamPct as Number) as Number {
+        if (stamPct >= 55) {
+            return Pal.ZONE_OK;
+        }
+        if (stamPct >= 22) {
+            return Pal.WARN_AMB;
+        }
+        return Pal.HIGH_RED;
+    }
+
+    private function strainColorForPct(strPct as Number) as Number {
+        if (strPct < 45) {
+            return Pal.ZONE_OK;
+        }
+        if (strPct < 82) {
+            return Pal.WARN_AMB;
+        }
+        return Pal.HIGH_RED;
+    }
+
+    private function drawStaminaPage(dc as Dc) as Void {
+        drawActiveHeader(dc, FourByFourSession.PAGE_STAMINA);
+
+        var se = mSession.stamina;
+        var strapOk = mSession.hrm.isConnected();
+        var stam = strapOk ? se.staminaPct() : null;
+        var a1 = strapOk ? se.dfaAlpha1() : null;
+        var br = strapOk ? se.breathingRateBrpm() : null;
+        var stState = se.staminaState();
+
+        var bannerTxt = "STRAP REQUIRED";
+        var bannerCol = Pal.HIGH_RED;
+        if (strapOk) {
+            if (stState == StaminaEngine.STAM_WALL) {
+                bannerTxt = "REDLINE · WALL";
+                bannerCol = Pal.HIGH_RED;
+            } else if (stState == StaminaEngine.STAM_DRIFT) {
+                bannerTxt = "HEAT · DRIFT";
+                bannerCol = Pal.WARN_AMB;
+            } else if (stState == StaminaEngine.STAM_SURGE) {
+                bannerTxt = (mSession.mode() == IntervalEngine.MODE_4X4) ? "PACE SURGE" : "CLIMB SURGE";
+                bannerCol = Pal.WARN_AMB;
+            } else if (stState == StaminaEngine.STAM_CRUISE && stam != null) {
+                bannerTxt = "ALL-DAY CRUISE";
+                bannerCol = Pal.ZONE_OK;
+            } else if (stState == StaminaEngine.STAM_NOISY) {
+                bannerTxt = "SIGNAL NOISY";
+                bannerCol = Pal.WARN_AMB;
+            } else {
+                var synced = Fmt.clampInt(se.dfaWindowBeats(), 0, StaminaEngine.DFA_MIN_BEATS);
+                bannerTxt = "SYNC R-R · " + synced.toString() + "/60";
+                bannerCol = Pal.REST_CYAN;
+            }
+        }
+
+        dc.setColor(bannerCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(CX, 108, fitBannerFont(dc, bannerTxt, 336), bannerTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var hasStam = (stam != null);
+        var stamVal = hasStam ? (stam as Number) : 0;
+        var heroCol = hasStam ? staminaColorForPct(stamVal) : Pal.LABEL;
+        var numStr = hasStam ? stamVal.toString() : "--";
+        var numFont = (dc.getTextWidthInPixels(numStr, fB104) <= 230) ? fB104 : fB76;
+        var numW = dc.getTextWidthInPixels(numStr, numFont);
+        var pctW = dc.getTextWidthInPixels("%", fB34);
+        var tagW = dc.getTextWidthInPixels("STAM", fB26);
+        var rightW = (pctW > tagW) ? pctW : tagW;
+        var lockX = CX - ((numW + 12 + rightW) / 2);
+
+        dc.setColor(heroCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(lockX, 170, numFont, numStr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(hasStam ? bannerCol : Pal.LABEL, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(lockX + numW + 12, 152, fB34, "%", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Pal.LABEL, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(lockX + numW + 12, 186, fB26, "STAM", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        drawSegmentedStaminaBar(dc, 60, 224, stam, strapOk ? se.dfaWindowBeats() : 0);
+        drawVDivider(dc, CX, 268, 384);
+
+        var a1Str = "--";
+        var a1Col = Pal.LABEL;
+        if (a1 != null) {
+            var av = a1 as Float;
+            a1Str = av.format("%.2f");
+            a1Col = (av >= 0.75f) ? Pal.ZONE_OK : ((av >= 0.50f) ? Pal.WARN_AMB : Pal.HIGH_RED);
+        }
+
+        var brStr = "--";
+        var brCol = Pal.LABEL;
+        if (br != null && (br as Number) > 0) {
+            var bv = br as Number;
+            brStr = bv.toString();
+            brCol = (bv <= 28) ? Pal.ZONE_OK : ((bv <= 39) ? Pal.WARN_AMB : Pal.HIGH_RED);
+        }
+
+        drawBigSplitCell(dc, 138, 282, 342, "DFA A1", a1Str, a1Col);
+        drawBigSplitCell(dc, 316, 282, 342, "BR / MIN", brStr, brCol);
+    }
+
+    private function drawSegmentedStaminaBar(
+        dc as Dc,
+        x0 as Number,
+        y0 as Number,
+        stamPct as Number?,
+        warmupBeats as Number
+    ) as Void {
+        var segCount = 12;
+        var segW = 25;
+        var segH = 22;
+        var gap = 3;
+
+        var litCount = 0;
+        var fillCol = 0x1A5E82;
+        if (stamPct != null) {
+            var sv = stamPct as Number;
+            fillCol = staminaColorForPct(sv);
+            if (sv <= 0) {
+                litCount = 0;
+            } else {
+                litCount = Fmt.clampInt((sv * segCount + 50) / 100, 1, segCount);
+            }
+        } else if (warmupBeats > 0) {
+            litCount = Fmt.clampInt((warmupBeats * segCount) / StaminaEngine.DFA_MIN_BEATS, 0, segCount);
+        }
+
+        for (var i = 0; i < segCount; i++) {
+            var bx = x0 + i * (segW + gap);
+            if (i < litCount) {
+                dc.setColor(fillCol, fillCol);
+                dc.fillRoundedRectangle(bx, y0, segW, segH, 5);
+            } else {
+                dc.setColor(Pal.CARD_HI, Pal.CARD_HI);
+                dc.fillRoundedRectangle(bx, y0, segW, segH, 5);
+                dc.setPenWidth(1);
+                dc.setColor(Pal.HAIRLINE, Graphics.COLOR_TRANSPARENT);
+                dc.drawRoundedRectangle(bx, y0, segW, segH, 5);
+            }
+        }
+
+        var vt2X = x0 + 3 * (segW + gap) - 2;
+        var vt1X = x0 + 7 * (segW + gap) - 2;
+        dc.setPenWidth(2);
+        dc.setColor(Pal.HIGH_RED, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(vt2X, y0 - 4, vt2X, y0 + segH + 4);
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(vt1X, y0 - 4, vt1X, y0 + segH + 4);
+        dc.setPenWidth(1);
+    }
+
+    // --- Active Page 4/4: Terrain Elevation Silhouette + Overlaid Rising Strain Curve (GAIN FT | MILES) ---
 
     private function drawRunElevPage(dc as Dc) as Void {
         drawActiveHeader(dc, FourByFourSession.PAGE_RUN_ELEV);
 
-        var x = 50;
+        var x = 54;
         var y = 88;
-        var w = 354;
+        var w = 346;
         var h = 158;
         dc.setColor(Pal.CARD, Pal.CARD);
         dc.fillRoundedRectangle(x, y, w, h, 16);
@@ -775,39 +1081,59 @@ class FourByFourView extends WatchUi.View {
         dc.drawRoundedRectangle(x, y, w, h, 16);
         dc.setPenWidth(1);
 
+        // Card header: Left "ELEV (+grade%)" | Right "STRAIN XX%"
+        var gr = mSession.engine.liveGradePct();
+        var elevHdr = (gr != null) ? ("ELEV " + Fmt.signedGradeStr(gr)) : "ELEV";
+        dc.setColor(Pal.REST_CYAN, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(x + 14, y + 19, fB26, elevHdr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var liveStr = mSession.hrm.isConnected() ? mSession.stamina.strainPct() : null;
+        var strHdr = (liveStr != null) ? ("STRAIN " + (liveStr as Number).toString() + "%") : "STRAIN --";
+        var strCol = (liveStr != null) ? strainColorForPct(liveStr as Number) : Pal.LABEL;
+        var strW = dc.getTextWidthInPixels(strHdr, fB26);
+        dc.setColor(strCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(x + w - 14 - strW, y + 19, fB26, strHdr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+
         var plotX = x + 14;
-        var plotY = y + 16;
-        var plotH = h - 32;
+        var plotY = y + 38;
+        var plotW = w - 28;
+        var plotH = h - 50;
 
-        if (mSession.elevSeries.count() < 2 || !mSession.elevSeries.hasValidData()) {
+        var hasElev = (mSession.elevSeries.count() >= 2 && mSession.elevSeries.hasValidData());
+        var hasStrain = (mSession.strainSeries.count() >= 2 && mSession.strainSeries.hasValidData());
+
+        if (!hasElev && !hasStrain) {
             dc.setColor(Pal.LABEL, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(CX, y + h / 2, fB26, "TRACKING ELEV...", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            dc.drawText(CX, plotY + plotH / 2, fB26, "TRACKING ELEV...", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         } else {
-            var mnE = (mSession.elevSeries.minValue() as Number).toFloat();
-            var mxE = (mSession.elevSeries.maxValue() as Number).toFloat();
-            var spanE = mxE - mnE;
-            if (spanE < 20.0f) {
-                var midE = (mxE + mnE) * 0.5f;
-                mnE = midE - 10.0f;
-                mxE = midE + 10.0f;
-                spanE = 20.0f;
+            if (hasElev) {
+                var mnE = (mSession.elevSeries.minValue() as Number).toFloat();
+                var mxE = (mSession.elevSeries.maxValue() as Number).toFloat();
+                var spanE = mxE - mnE;
+                if (spanE < 20.0f) {
+                    var midE = (mxE + mnE) * 0.5f;
+                    mnE = midE - 10.0f;
+                    mxE = midE + 10.0f;
+                    spanE = 20.0f;
+                }
+                plotScaledBuffer(dc, mSession.elevSeries, plotX, plotY, plotW, plotH, mnE, spanE, Pal.REST_CYAN, Pal.ELEV_FILL, !hasStrain);
             }
-            var lblTop = Fmt.round(mxE).toString();
-            var lblBot = Fmt.round(mnE).toString();
 
-            var maxLblW = dc.getTextWidthInPixels(lblTop, fB26);
-            var wBot = dc.getTextWidthInPixels(lblBot, fB26);
-            if (wBot > maxLblW) { maxLblW = wBot; }
-            var plotW = w - 28 - maxLblW - 14;
-            if (plotW < 176) { plotW = 176; }
-            var axisRightX = x + w - 10;
+            // Subtle VT1 (45%) & Wall (82%) dashed reference lines
+            var yVt1 = plotY + plotH - Fmt.round(0.45f * plotH.toFloat());
+            var yWall = plotY + plotH - Fmt.round(0.82f * plotH.toFloat());
+            dc.setPenWidth(1);
+            for (var dx = plotX; dx < plotX + plotW - 6; dx += 12) {
+                dc.setColor(0x224034, Graphics.COLOR_TRANSPARENT);
+                dc.drawLine(dx, yVt1, dx + 5, yVt1);
+                dc.setColor(0x4A1D26, Graphics.COLOR_TRANSPARENT);
+                dc.drawLine(dx, yWall, dx + 5, yWall);
+            }
 
-            dc.setColor(Pal.SUB, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(axisRightX - dc.getTextWidthInPixels(lblTop, fB26), plotY + 6, fB26, lblTop, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
-            dc.setColor(Pal.LABEL, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(axisRightX - dc.getTextWidthInPixels(lblBot, fB26), plotY + plotH - 6, fB26, lblBot, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
-
-            plotScaledBuffer(dc, mSession.elevSeries, plotX, plotY, plotW, plotH, mnE, spanE, Pal.REST_CYAN, Pal.ELEV_FILL, true);
+            if (hasStrain) {
+                var overlayCol = (liveStr != null) ? strainColorForPct(liveStr as Number) : Pal.HR_CORAL;
+                plotScaledBuffer(dc, mSession.strainSeries, plotX, plotY, plotW, plotH, 0.0f, 100.0f, overlayCol, 0, true);
+            }
         }
 
         drawHDivider(dc, 256, 172);
@@ -939,6 +1265,16 @@ class FourByFourView extends WatchUi.View {
         var h = hr as Number;
         var eng = mSession.engine;
         if (h > eng.workHighBpm()) { return Pal.HIGH_RED; }
+        if (mSession.mode() == IntervalEngine.MODE_HILL_INTERVALS) {
+            if (h >= eng.hillWorkLowBpm()) { return Pal.ZONE_OK; }
+            if (eng.isHillGoalReached()) {
+                return (h >= eng.restLowBpm()) ? Pal.REST_CYAN : Pal.SUB;
+            }
+            if (!eng.isHill80Reached() && eng.calState() == IntervalEngine.CAL_ASCENDING) {
+                return Pal.WARN_AMB;
+            }
+            return (h >= eng.restLowBpm()) ? Pal.REST_CYAN : Pal.WARN_AMB;
+        }
         if (h >= eng.workLowBpm()) { return Pal.ZONE_OK; }
         var st = eng.state();
         if (mSession.mode() == IntervalEngine.MODE_4X4 && st != IntervalEngine.ST_REST && st != IntervalEngine.ST_COMPLETE) {
@@ -999,6 +1335,31 @@ class FourByFourView extends WatchUi.View {
             return;
         }
 
+        if (mode == IntervalEngine.MODE_HILL_INTERVALS) {
+            var goalDone = sumBool(sum, :hillGoalDone, false);
+            var z80 = sumInt(sum, :zoneWorkSec, 0);
+            var z60 = sumInt(sum, :above60Sec, sumInt(sum, :above70Sec, 0));
+            var hillCount = sumInt(sum, :validClimbs, 0);
+
+            dc.setColor(goalDone ? Pal.ZONE_OK : Pal.INK, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(CX, 56, fB34, goalDone ? "HILL INT DONE" : "HILL INT SAVED", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+            var z80Txt = Fmt.timerMS(z80);
+            dc.setColor(Pal.ZONE_OK, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(CX, 146, fitHeroFont(dc, z80Txt, 360), z80Txt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+            dc.setColor(Pal.SUB, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(CX, 216, fB26, "IN 80%+ HIIT (16M GOAL)", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+            drawHDivider(dc, 248, 172);
+            drawVDivider(dc, CX, 258, 378);
+
+            var col60Sum = (z60 >= IntervalEngine.HILL_TARGET_60_SEC) ? Pal.ZONE_OK : Pal.REST_CYAN;
+            drawBigSplitCell(dc, 138, 274, 336, "60%+ TIME", Fmt.timerMS(z60), col60Sum);
+            drawBigSplitCell(dc, 316, 274, 336, "HILLS", hillCount.toString(), Pal.INK);
+            return;
+        }
+
         var reps = sumInt(sum, :completedReps, 0);
         var zoneSec = sumInt(sum, :zoneWorkSec, 0);
         var distM = sumFloat(sum, :distM, 0.0f);
@@ -1022,7 +1383,8 @@ class FourByFourView extends WatchUi.View {
 
     private function drawSummaryChartPage(dc as Dc, sum as Dictionary) as Void {
         var maxUsed = sumInt(sum, :maxHrUsed, mSession.maxHr());
-        drawHrBandCard(dc, 62, 56, 330, 176, false, maxUsed);
+        var sumMode = sumInt(sum, :mode, IntervalEngine.MODE_4X4);
+        drawHrBandCard(dc, 62, 56, 330, 176, false, maxUsed, sumMode == IntervalEngine.MODE_HILL_INTERVALS);
 
         drawHDivider(dc, 246, 172);
         drawVDivider(dc, CX, 256, 378);

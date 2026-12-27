@@ -60,9 +60,9 @@ function testFmtFormattingEdgeCases(logger as Test.Logger) as Boolean {
 
 (:test)
 function testAllIntervalAudioCuesExecuteCleanlyInSimulator(logger as Test.Logger) as Boolean {
-    // Execute EVERY single cue (0..16) across Piezo Custom, BT/System Tones, and Vibe Only inside FR965 VM!
+    // Execute EVERY single cue (0..17) across Piezo Custom, BT/System Tones, and Vibe Only inside FR965 VM!
     for (var mode = 0; mode < IntervalAudio.AUDIO_MODE_COUNT; mode++) {
-        for (var cue = 0; cue <= IntervalAudio.CUE_GATE_BLOCKED; cue++) {
+        for (var cue = 0; cue <= IntervalAudio.CUE_INTERVAL_START; cue++) {
             IntervalAudio.playCue(cue, mode);
         }
     }

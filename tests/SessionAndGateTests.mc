@@ -106,11 +106,14 @@ function testPauseResumeStaleHrPurgeAndKeepAwakeNoDeadlock(logger as Test.Logger
     sess.setGpsQualityForTest(Position.QUALITY_GOOD);
     Test.assert(sess.requestStartFromLobby());
 
-    // Enter WORK_RUNNING above workLowBpm, then Pause, drop HR to 110 BPM, Resume -> MUST freeze immediately!
+    // Enter WORK_RUNNING via 4s running stride above workLowBpm, Pause, drop HR to 110 BPM -> warns below zone;
+    // Pause again and lose HR completely -> Resume freezes in ST_WORK_FROZEN!
     var workHr = sess.engine.workLowBpm() + 5;
-    sess.engine.onActiveSecondTick(workHr, workHr, true, 100.0f, 10.0f, 3.5f, 1, nowMs + 1000);
-    sess.engine.onActiveSecondTick(workHr, workHr, true, 100.0f, 13.5f, 3.5f, 2, nowMs + 2000);
+    for (var st = 0; st < 4; st++) {
+        sess.engine.onActiveSecondTick(workHr, workHr, true, 100.0f, 10.0f + st.toFloat() * 3.5f, 3.5f, 1 + st, nowMs + (1 + st) * 1000);
+    }
     Test.assertEqual(sess.engine.state(), IntervalEngine.ST_WORK_RUNNING);
+    Test.assert(sess.engine.hasReachedZoneThisRep());
 
     sess.pauseSession();
     Test.assertEqual(sess.phase(), FourByFourSession.PHASE_PAUSED);
@@ -118,7 +121,15 @@ function testPauseResumeStaleHrPurgeAndKeepAwakeNoDeadlock(logger as Test.Logger
     sess.hrm.onExternalHrPacket(110, "BLE", 0, System.getTimer());
     sess.resumeSession();
     Test.assertEqual(sess.phase(), FourByFourSession.PHASE_ACTIVE);
+    Test.assertEqual(sess.engine.state(), IntervalEngine.ST_WORK_RUNNING);
+    Test.assert(sess.engine.isBelowWorkWarnActive());
+
+    sess.pauseSession();
+    sess.setSystemHrSampleForTest(null, null);
+    sess.hrm.stopListening();
+    sess.resumeSession();
     Test.assertEqual(sess.engine.state(), IntervalEngine.ST_WORK_FROZEN);
+    sess.hrm.onExternalHrPacket(workHr, "BLE", 0, System.getTimer());
 
     // Keep-Awake: 48s cap -> cooldown -> DISPLAY_OFF rest MUST NOT auto-wake, MUST unlock on wrist raise!
     var t0 = System.getTimer() + 10000;
@@ -194,7 +205,7 @@ function testHrmActiveDropReconnectAndSanitizerExpiry(logger as Test.Logger) as 
 function testHillCalibrationSavesAsRunningActivityAndRestoresStorage(logger as Test.Logger) as Boolean {
     var sess = new FourByFourSession();
     var origMode = sess.mode();
-    if (sess.mode() != IntervalEngine.MODE_HILL_CAL) {
+    while (sess.mode() != IntervalEngine.MODE_HILL_CAL) {
         sess.stepMode(1);
     }
     Test.assertEqual(sess.mode(), IntervalEngine.MODE_HILL_CAL);
@@ -214,7 +225,7 @@ function testHillCalibrationSavesAsRunningActivityAndRestoresStorage(logger as T
 
     // Restore original mode preference in simulator storage
     sess.returnToLobby();
-    if (sess.mode() != origMode) {
+    while (sess.mode() != origMode) {
         sess.stepMode(1);
     }
     sess.stopAppServices();
@@ -230,7 +241,7 @@ function testBinaryMaxHrChoiceSupportsDownwardAndUpwardRecalibration(logger as T
 
     // Seed calibrated Max HR = 177, switch to HILL MAX HR mode
     sess.saveCalibratedMaxHr(177);
-    if (sess.mode() != IntervalEngine.MODE_HILL_CAL) {
+    while (sess.mode() != IntervalEngine.MODE_HILL_CAL) {
         sess.stepMode(1);
     }
 
@@ -262,9 +273,83 @@ function testBinaryMaxHrChoiceSupportsDownwardAndUpwardRecalibration(logger as T
     } else {
         sess.resetMaxHrToWatch();
     }
-    if (sess.mode() != origMode) {
+    while (sess.mode() != origMode) {
         sess.stepMode(1);
     }
+    sess.stopAppServices();
+    return true;
+}
+
+(:test)
+function testStaminaEngineDfaAlpha1AndFourPageNavigation(logger as Test.Logger) as Boolean {
+    var sess = new FourByFourSession();
+    Test.assertEqual(FourByFourSession.PAGE_COUNT, 4);
+    Test.assertEqual(FourByFourSession.PAGE_STAMINA, 2);
+    Test.assertEqual(FourByFourSession.PAGE_RUN_ELEV, 3);
+
+    var se = sess.stamina;
+    se.reset();
+    var nowMs = 15000;
+
+    // 1. Warmup < 60 clean beats -> STAM_SYNCING, dfaAlpha1 == null, staminaPct == null
+    for (var w = 0; w < 25; w++) {
+        nowMs += 600;
+        se.ingestRawRr(600 + ((w % 2 == 0) ? 10 : -10), nowMs);
+    }
+    se.onSecondTick(nowMs, true, true, 22);
+    Test.assert(se.dfaAlpha1() == null);
+    Test.assert(se.staminaPct() == null);
+    Test.assertEqual(se.staminaState(), StaminaEngine.STAM_SYNCING);
+
+    // 2. Recovery / Cruise (120 correlated beats + 20 br/min) -> alpha1 >= 0.80, STAM_CRUISE
+    se.reset();
+    nowMs = 30000;
+    var seed = 24681;
+    var ar = 0.0f;
+    for (var i = 0; i < 120; i++) {
+        seed = ((seed * 1103515245) + 12345) & 0x7FFFFFFF;
+        var n = (((seed % 1000).toFloat() / 500.0f) - 1.0f) * 22.0f;
+        ar = 0.68f * ar + n;
+        var rr = 650 + Fmt.round(ar);
+        nowMs += rr;
+        se.ingestRawRr(rr, nowMs);
+    }
+    for (var c = 0; c < 6; c++) {
+        nowMs += 1000;
+        se.onSecondTick(nowMs, true, true, 20);
+    }
+    Test.assert(se.dfaAlpha1() != null);
+    Test.assert((se.dfaAlpha1() as Float) >= 0.80f);
+    Test.assert((se.staminaPct() as Number) >= 70);
+    Test.assertEqual(se.staminaState(), StaminaEngine.STAM_CRUISE);
+
+    // 3. Hard 4x4 redline push (anti-correlated R-R + 50 br/min on steep HR ramp) -> alpha1 < 0.50, STAM_WALL
+    se.reset();
+    nowMs = 300000;
+    var ac = 0.0f;
+    for (var k = 0; k < 360; k++) {
+        seed = ((seed * 1103515245) + 12345) & 0x7FFFFFFF;
+        var wn = (((seed % 1000).toFloat() / 500.0f) - 1.0f) * 10.0f;
+        ac = -0.50f * ac + wn;
+        var rrHi = (490 - ((k * 160) / 360)) + Fmt.round(ac);
+        nowMs += rrHi;
+        se.ingestRawRr(rrHi, nowMs);
+    }
+    for (var tw = 0; tw < 8; tw++) {
+        nowMs += 1000;
+        se.onSecondTick(nowMs, true, true, 50);
+    }
+    Test.assert(se.dfaAlpha1() != null);
+    Test.assert((se.dfaAlpha1() as Float) < 0.50f);
+    Test.assertEqual(se.staminaState(), StaminaEngine.STAM_WALL);
+    Test.assert((se.staminaPct() as Number) <= 22);
+
+    // 4. Strap disconnect blanks telemetry immediately
+    se.onSecondTick(nowMs + 1000, true, false, 50);
+    Test.assert(se.dfaAlpha1() == null);
+    Test.assert(se.staminaPct() == null);
+    Test.assertEqual(se.staminaState(), StaminaEngine.STAM_NO_STRAP);
+
     sess.stopAppServices();
     return true;
 }

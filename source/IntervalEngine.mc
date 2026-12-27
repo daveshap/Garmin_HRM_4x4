@@ -1,34 +1,47 @@
 import Toybox.Lang;
 import Toybox.Math;
 
-// Pure Norwegian 4x4 HR-Gated Interval State Machine + Auto-Hill GPS/Barometer Max HR Calibration Engine
-// + Anti-Harmonic 3-Layer Split-Beat ECG R-R Artifact Filter.
+// Clinical NTNU CERG Norwegian 4x4 Stride-Triggered Interval State Machine + Cumulative Hill Intervals (80%+ HIIT)
+// + Auto-Hill GPS/Barometer Max HR Calibration Engine + Anti-Harmonic 3-Layer Split-Beat ECG R-R Artifact Filter.
 //
 // Core Guarantees:
-//   1. Work timer (4:00 = exact 240s per rep x 4) ONLY decrements while trusted HRM 600 HR >= 85% HRmax.
-//      - 2s >= 85% HRmax fires R2-D2 chirp and arms/resumes the 4:00 clock with exact 4:00 FIT lap alignment.
-//      - < 85% HRmax holds/freezes work credit immediately, plays descending TOO LOW after debounce
-//        (suppressed when strap signal is lost), and requires 2s recovery (or +2 BPM) to resume cleanly.
-//      - > 95% HRmax alerts TOO HIGH while timer keeps ticking; final 5..1 countdown preserves visual accuracy.
-//   2. Active Recovery (3:00 after each rep) warns JOG UP if HR drops < 70% HRmax on Reps 1-3 (allows free
-//      cooldown on Rep 4 final rest) and splits cleanly into cooldown if Auto-End is Off.
-//   3. Auto-Hill MAX HR CAL works on any hill (20s-5m) via 5s GPS+Baro grade + VAM canopy fallback + 4 m/s
-//      DEM/baro discontinuity absorption + 8s post-crest HR overshoot capture + 12s flat-ridge exit +
-//      non-corruptible validated-climb-only plateau & cross-climb convergence (plus flush-on-save at crest).
+//   1. Norwegian 4x4 (Helgerud et al. 2007 / NTNU CERG):
+//      - 4s confirmed break into running stride (HRM 600 AntPlus.RunningDynamicsData.walkingFlag == false,
+//        with FR965 wrist cadence + SatIQ GPS velocity fallback) fires CUE_INTERVAL_START and starts the 4:00 clock.
+//      - Reaching >= 85% HRmax for 2s fires CUE_R2D2_LOCK_IN target-zone confirmation (90s natural ramp grace).
+//      - > 95% HRmax warns CUE_TOO_HIGH; dipping < 85% after reaching zone (or stalling >90s) warns CUE_TOO_LOW;
+//        strap loss freezes the clock cleanly without false low-HR spam.
+//      - 3:00 Active Recovery uses NTNU CERG's 60-70% HRmax band (warns JOG UP only below 60% HRmax on Reps 1-3).
+//   2. Hill Intervals (MODE_HILL_INTERVALS):
+//      - Purely cumulative open-ended hill repeats (ZERO 4-minute rep timer or 4-minute stop alerts).
+//      - Accumulates 16:00 (960s) >= 80% HRmax (ACSM / Garmin Z4+Z5 HIIT threshold) and 25:00 (1500s) >= 60% HRmax,
+//        alerting CUE_WORKOUT_COMPLETE once when done without auto-ending.
+//   3. Auto-Hill MAX HR CAL works open-ended on any hill via 4-phase relative terrain tracking + 15s sustained ECG mean.
 class IntervalEngine {
-    public static const MODE_4X4          = 0;
-    public static const MODE_HILL_CAL     = 1;
-    public static const MODE_COUNT        = 2;
+    public static const MODE_4X4            = 0;
+    public static const MODE_HILL_CAL       = 1;
+    public static const MODE_HILL_INTERVALS = 2;
+    public static const MODE_HILL_LAPS      = 2; // Alias
+    public static const MODE_COUNT          = 3;
 
-    public static const TOTAL_REPS        = 4;
-    public static const WORK_DURATION_SEC = 240; // 4:00 effective >= 85% HRmax per rep
-    public static const REST_DURATION_SEC = 180; // 3:00 active recovery per rep
+    public static const TOTAL_REPS          = 4;
+    public static const WORK_DURATION_SEC   = 240; // 4:00 clinical CERG interval per rep x 4
+    public static const REST_DURATION_SEC   = 180; // 3:00 active recovery (60-70% HRmax) per rep
+    public static const STRIDE_CONFIRM_SEC  = 4;   // 4s sustained running stride starts 4:00 interval clock
+    public static const WORK_RAMP_GRACE_SEC = 90;  // 90s natural cardiac lag ramp window inside 4:00 interval
+
+    // Hill Intervals cumulative volume targets (16:00 >= 80% HRmax + 25:00 total >= 60% HRmax; never auto-ends)
+    public static const HILL_TARGET_80_SEC      = 960;
+    public static const HILL_TARGET_60_SEC      = 1500;
+    public static const HILL_LAPS_TARGET_85_SEC = 960;  // Legacy alias
+    public static const HILL_LAPS_TARGET_70_SEC = 1500; // Legacy alias
 
     // Norwegian 4x4 states
-    public static const ST_RAMP_UP        = 0; // Running / warming up toward 85% HRmax
-    public static const ST_WORK_RUNNING   = 1; // >= 85% HRmax: 4:00 clock actively counting down
-    public static const ST_WORK_FROZEN    = 2; // < 85% HRmax or strap lost: 4:00 clock FROZEN
-    public static const ST_REST           = 3; // 3:00 active recovery / cooldown
+    public static const ST_WAIT_STRIDE    = 0; // Waiting for 4s running stride to trigger 4:00 interval timer
+    public static const ST_RAMP_UP        = 0; // Alias
+    public static const ST_WORK_RUNNING   = 1; // 4:00 interval clock actively counting down
+    public static const ST_WORK_FROZEN    = 2; // Strap signal lost mid-interval: 4:00 clock paused until strap returns
+    public static const ST_REST           = 3; // 3:00 active recovery (60-70% HRmax) / Rep 4 cooldown
     public static const ST_COMPLETE       = 4; // All 4 reps + 4th 3:00 rest finished
 
     // 4-Phase Relative Terrain Hill Detector states (works across any elevation floor/ridge topology)
@@ -52,19 +65,34 @@ class IntervalEngine {
     // Active mode & HRmax anchor
     private var mMode as Number = MODE_4X4;
     private var mMaxHr as Number = 185;
-    private var mWorkLowBpm as Number = 158;
-    private var mWorkHighBpm as Number = 175;
-    private var mRestLowBpm as Number = 130;
+    private var mWorkLowBpm as Number = 158;     // 85% HRmax (Norwegian 4x4 target floor)
+    private var mHillWorkLowBpm as Number = 148; // 80% HRmax (Hill Intervals HIIT / Z4 floor)
+    private var mWorkHighBpm as Number = 175;    // 95% HRmax (Redline ceiling)
+    private var mRestLowBpm as Number = 111;     // 60% HRmax (CERG 60-70% active recovery floor)
 
-    // 4x4 state
-    private var mState as Number = ST_RAMP_UP;
+    // Gait / Running-stride telemetry (HRM 600 ANT+ walkingFlag + FR965 wrist cadence)
+    private var mStrapWalkingFlag as Boolean? = null;
+    private var mLiveCadenceSpm as Number? = null;
+    private var mIsRunningGait as Boolean = false;
+    private var mStrideConfirmSec as Number = 0;
+    private var mNonRunRampSec as Number = 0;
+
+    // 4x4 & Hill Intervals state
+    private var mState as Number = ST_WAIT_STRIDE;
     private var mRep as Number = 1;
     private var mCompletedReps as Number = 0;
     private var mWorkRemSec as Number = WORK_DURATION_SEC;
     private var mRestRemSec as Number = REST_DURATION_SEC;
     private var mCooldownSec as Number = 0;
     private var mTotalZoneWorkSec as Number = 0;
+    private var mTotalAbove60Sec as Number = 0;
     private var mFrozenTotalSec as Number = 0;
+    private var mReachedZoneThisRep as Boolean = false;
+    private var mBelowWorkWarnActive as Boolean = false;
+    private var mHill80Reached as Boolean = false;
+    private var mHillGoalReached as Boolean = false;
+    private var mHillInZoneOnClimb as Boolean = false;
+    private var mWarmedAbove60 as Boolean = false;
 
     private var mAboveTargetSec as Number = 0;
     private var mBelowWorkSec as Number = 0;
@@ -150,24 +178,67 @@ class IntervalEngine {
         reset(MODE_4X4, 185);
     }
 
-    // Ceiling on lower floors (85%, 70%) and floor on ceiling (95%) guarantee displayed % NEVER contradicts gate!
+    // Exact integer ceil(85%, 80%, 60%) and floor(95%) eliminate IEEE-754 float32 200*0.60f=120.000008 -> 121 drift!
     public static function workLowForMax(maxHr as Number) as Number {
-        return Fmt.ceilInt(maxHr.toFloat() * 0.85f);
+        return (maxHr * 85 + 99) / 100;
+    }
+
+    public static function hillWorkLowForMax(maxHr as Number) as Number {
+        return (maxHr * 80 + 99) / 100;
     }
 
     public static function workHighForMax(maxHr as Number) as Number {
-        return Fmt.floorInt(maxHr.toFloat() * 0.95f);
+        return (maxHr * 95) / 100;
     }
 
     public static function restLowForMax(maxHr as Number) as Number {
-        return Fmt.ceilInt(maxHr.toFloat() * 0.70f);
+        return (maxHr * 60 + 99) / 100;
     }
 
     public function configureMaxHr(maxHr as Number) as Void {
         mMaxHr = Fmt.clampInt(maxHr, 120, 230);
         mWorkLowBpm = workLowForMax(mMaxHr);
+        mHillWorkLowBpm = hillWorkLowForMax(mMaxHr);
         mWorkHighBpm = workHighForMax(mMaxHr);
         mRestLowBpm = restLowForMax(mMaxHr);
+    }
+
+    public function setGaitTelemetry(strapWalkingFlag as Boolean?, cadenceSpm as Number?) as Void {
+        mStrapWalkingFlag = strapWalkingFlag;
+        mLiveCadenceSpm = cadenceSpm;
+    }
+
+    public static function detectRunningStride(
+        strapWalkingFlag as Boolean?,
+        cadenceSpm as Number?,
+        speedMps as Float?,
+        liveHr as Number?,
+        workLowBpm as Number
+    ) as Boolean {
+        var spd = (speedMps != null) ? (speedMps as Float) : 0.0f;
+        // 1. Primary HRM 600 ANT+ RunningDynamics flight-phase boolean (false = running, true = walking)
+        if (strapWalkingFlag != null) {
+            if (!(strapWalkingFlag as Boolean)) {
+                return true;
+            }
+            return (spd >= 2.85f);
+        }
+        // 2. Fallback (BLE Open Mode without ANT+ RD): FR965 wrist cadence + SatIQ GPS speed
+        var cad = (cadenceSpm != null) ? (cadenceSpm as Number) : 0;
+        if (cad >= 146 && (spd >= 1.45f || speedMps == null)) {
+            return true;
+        }
+        if (cad >= 73 && cad <= 112 && spd >= 2.15f) {
+            return true;
+        }
+        if (spd >= 2.25f) {
+            return true;
+        }
+        // 3. Indoor / stationary safety fallback: already at >= 85% HRmax target
+        if (liveHr != null && (liveHr as Number) >= workLowBpm) {
+            return true;
+        }
+        return false;
     }
 
     public function reset(mode as Number, maxHr as Number) as Void {
@@ -189,14 +260,26 @@ class IntervalEngine {
             mSortTmp[r] = 0;
         }
 
-        mState = ST_RAMP_UP;
+        mState = ST_WAIT_STRIDE;
         mRep = 1;
         mCompletedReps = 0;
         mWorkRemSec = WORK_DURATION_SEC;
         mRestRemSec = REST_DURATION_SEC;
         mCooldownSec = 0;
         mTotalZoneWorkSec = 0;
+        mTotalAbove60Sec = 0;
         mFrozenTotalSec = 0;
+        mReachedZoneThisRep = false;
+        mBelowWorkWarnActive = false;
+        mHill80Reached = false;
+        mHillGoalReached = false;
+        mHillInZoneOnClimb = false;
+        mWarmedAbove60 = false;
+        mStrapWalkingFlag = null;
+        mLiveCadenceSpm = null;
+        mIsRunningGait = false;
+        mStrideConfirmSec = 0;
+        mNonRunRampSec = 0;
 
         mAboveTargetSec = 0;
         mBelowWorkSec = 0;
@@ -281,6 +364,9 @@ class IntervalEngine {
         mBelowWorkSec = 0;
         mAboveHighSec = 0;
         mBelowRestSec = 0;
+        mStrideConfirmSec = 0;
+        mNonRunRampSec = 0;
+        mBelowWorkWarnActive = false;
         mTooHighActive = false;
         mTooLowRestActive = false;
         mLastLowAlertSec = null;
@@ -288,7 +374,7 @@ class IntervalEngine {
         mLastLockAudioSec = null;
     }
 
-    // Called on Resume: prevents fake work countdown if HR dropped while paused, and re-anchors altitude datum.
+    // Called on Resume: freezes only if HRM signal is absent; otherwise resumes clinical 4x4 clock cleanly.
     public function onSessionResume(liveHr as Number?, altMeters as Float?) as Void {
         clearRrState();
         mHistCount = 0;
@@ -306,9 +392,11 @@ class IntervalEngine {
             mClimbPeakAltM = altMeters as Float;
         }
         if (mMode == MODE_4X4 && mState == ST_WORK_RUNNING) {
-            if (liveHr == null || (liveHr as Number) < mWorkLowBpm) {
+            if (liveHr == null) {
                 mState = ST_WORK_FROZEN;
-                mHrLostActive = (liveHr == null);
+                mHrLostActive = true;
+            } else if (mReachedZoneThisRep && (liveHr as Number) < mWorkLowBpm) {
+                mBelowWorkWarnActive = true;
             }
         }
     }
@@ -342,13 +430,15 @@ class IntervalEngine {
         //   - Hard-capped at <= 2 consecutive recombinations so real rapid 180-210 BPM beats can NEVER lock at 1/2x HR!
         var anchor = (mRecentCount >= 3) ? medianOfRecentRr() : 0;
         var hasAnchor = (anchor > 0);
-        var streamLive = (mLastRrAtMs != null && Fmt.elapsedMs(nowMs, mLastRrAtMs) <= 2500);
+        var streamLive = (mLastRrAtMs != null && Fmt.elapsedMs(nowMs, mLastRrAtMs) <= 3500);
 
+        var canRecombine = (rr < RR_MIN_MS) || (mConsecutiveRecombines < 3);
         if (mPendingShortRr != null) {
-            if (!streamLive || !hasAnchor || mPendingShortAtMs == null || Fmt.elapsedMs(nowMs, mPendingShortAtMs) > 1600) {
+            if (!hasAnchor || mPendingShortAtMs == null || Fmt.elapsedMs(nowMs, mPendingShortAtMs) > 1600) {
                 mPendingShortRr = null;
                 mPendingShortAtMs = null;
             } else {
+                var wasSubMin = ((mPendingShortRr as Number) < RR_MIN_MS);
                 var sumRr = (mPendingShortRr as Number) + rr;
                 var ancF = anchor.toFloat();
                 if (sumRr.toFloat() < ancF * 0.74f) {
@@ -357,14 +447,16 @@ class IntervalEngine {
                 }
                 mPendingShortRr = null;
                 mPendingShortAtMs = null;
-                if (sumRr.toFloat() >= ancF * 0.74f && sumRr.toFloat() <= ancF * 1.34f && mConsecutiveRecombines < 2) {
+                if (sumRr.toFloat() >= ancF * 0.74f && sumRr.toFloat() <= ancF * 1.34f && (wasSubMin || mConsecutiveRecombines < 3)) {
                     rr = sumRr;
-                    mConsecutiveRecombines += 1;
+                    if (!wasSubMin) {
+                        mConsecutiveRecombines += 1;
+                    }
                 } else if (rr < RR_MIN_MS) {
                     return;
                 }
             }
-        } else if (streamLive && hasAnchor && mConsecutiveRecombines < 2 && rr.toFloat() < anchor.toFloat() * 0.74f) {
+        } else if (streamLive && hasAnchor && canRecombine && rr.toFloat() < anchor.toFloat() * 0.74f) {
             mPendingShortRr = rr;
             mPendingShortAtMs = nowMs;
             return;
@@ -475,47 +567,64 @@ class IntervalEngine {
 
         if (mMode == MODE_HILL_CAL) {
             var curDist = (distMeters != null) ? (distMeters as Float) : 0.0f;
-            return stepHillCalibration(hrTrusted, altMeters, curDist, speedMps, vamMps);
+            return stepHillCalibration(hrTrusted, altMeters, curDist, speedMps, vamMps, true);
         }
-        return stepFourByFour(liveHr, hrTrusted, totalActiveSec);
+        if (mMode == MODE_HILL_INTERVALS) {
+            var lapDist = (distMeters != null) ? (distMeters as Float) : 0.0f;
+            return stepHillIntervals(liveHr, hrTrusted, altMeters, lapDist, speedMps, vamMps, totalActiveSec);
+        }
+        if (hrTrusted && liveHr != null && (liveHr as Number) >= mRestLowBpm) {
+            mTotalAbove60Sec += 1;
+            mWarmedAbove60 = true;
+        }
+        var validHr = (hrTrusted && liveHr != null && (liveHr as Number) > 0) ? (liveHr as Number) : null;
+        mIsRunningGait = detectRunningStride(mStrapWalkingFlag, mLiveCadenceSpm, speedMps, validHr, mWorkLowBpm);
+        return stepFourByFour(validHr, mIsRunningGait, totalActiveSec);
     }
 
-    // --- Norwegian 4x4 HR-Gated State Machine ---
+    // --- Clinical NTNU CERG Stride-Triggered Norwegian 4x4 State Machine ---
 
-    private function stepFourByFour(liveHr as Number?, hrTrusted as Boolean, totalActiveSec as Number) as Number {
+    private function stepFourByFour(validHr as Number?, isRunningStride as Boolean, totalActiveSec as Number) as Number {
         if (mState == ST_COMPLETE) {
             mCooldownSec += 1;
-            mHrLostActive = !hrTrusted || (liveHr == null);
+            mHrLostActive = (validHr == null);
             return IntervalAudio.CUE_NONE;
         }
 
-        var validHr = (hrTrusted && liveHr != null && (liveHr as Number) > 0) ? (liveHr as Number) : null;
         mHrLostActive = (validHr == null);
 
-        if (mState == ST_RAMP_UP) {
-            if (validHr != null && (validHr as Number) >= mWorkLowBpm) {
-                mAboveTargetSec += 1;
-                if (mAboveTargetSec >= 2) {
+        // 1. Waiting for 4 consecutive seconds of running stride to start the 4:00 interval clock
+        if (mState == ST_WAIT_STRIDE) {
+            if (validHr != null && isRunningStride) {
+                mStrideConfirmSec += 1;
+                if (mStrideConfirmSec >= STRIDE_CONFIRM_SEC) {
                     mState = ST_WORK_RUNNING;
+                    mStrideConfirmSec = 0;
+                    mNonRunRampSec = 0;
                     mAboveTargetSec = 0;
                     mBelowWorkSec = 0;
                     mAboveHighSec = 0;
+                    mBelowWorkWarnActive = false;
                     mTooHighActive = false;
                     mLastLowAlertSec = null;
                     mLastHighAlertSec = null;
-                    // Open FIT lap at full WORK_DURATION_SEC (240s) so FIT work lap spans exact 4:00!
                     mNeedFitLap = true;
-                    mLastLockAudioSec = totalActiveSec;
-                    return IntervalAudio.CUE_R2D2_LOCK_IN;
+                    if ((validHr as Number) >= mWorkLowBpm) {
+                        mReachedZoneThisRep = true;
+                        mLastLockAudioSec = totalActiveSec;
+                        return IntervalAudio.CUE_R2D2_LOCK_IN;
+                    }
+                    mReachedZoneThisRep = false;
+                    return IntervalAudio.CUE_INTERVAL_START;
                 }
             } else {
-                mAboveTargetSec = 0;
+                mStrideConfirmSec = 0;
             }
             return IntervalAudio.CUE_NONE;
         }
 
+        // 2. Active 4:00 Work Interval (clinical CERG clock runs through ramp; freezes ONLY on HRM strap loss)
         if (mState == ST_WORK_RUNNING) {
-            // Strap lost -> immediately freeze clock without crediting work & without false "TOO LOW" push spam!
             if (validHr == null) {
                 mState = ST_WORK_FROZEN;
                 mAboveTargetSec = 0;
@@ -527,30 +636,68 @@ class IntervalEngine {
             }
 
             var hrNow = validHr as Number;
-            if (hrNow < mWorkLowBpm) {
-                // Hold work clock on below-floor seconds (zero cheating!), delay freeze alert by 2-3s debounce
-                mBelowWorkSec += 1;
-                mAboveHighSec = 0;
-                mTooHighActive = false;
-                mFrozenTotalSec += 1;
-                var deepDrop = (hrNow <= (mWorkLowBpm - 3));
-                if (mBelowWorkSec >= 3 || (deepDrop && mBelowWorkSec >= 2)) {
-                    mState = ST_WORK_FROZEN;
-                    mAboveTargetSec = 0;
-                    if (mLastLowAlertSec == null || (totalActiveSec - (mLastLowAlertSec as Number)) >= 8) {
-                        mLastLowAlertSec = totalActiveSec;
-                        return IntervalAudio.CUE_TOO_LOW;
+            mWorkRemSec -= 1;
+
+            var wantLockChirp = false;
+            var wantTooLowCue = false;
+            var wantTooHighCue = false;
+
+            if (hrNow >= mWorkLowBpm) {
+                mTotalZoneWorkSec += 1;
+                mBelowWorkSec = 0;
+                mNonRunRampSec = 0;
+                var wasWarnedLow = mBelowWorkWarnActive;
+                mBelowWorkWarnActive = false;
+
+                if (!mReachedZoneThisRep) {
+                    mAboveTargetSec += 1;
+                    if (mAboveTargetSec >= 2) {
+                        mReachedZoneThisRep = true;
+                        mAboveTargetSec = 0;
+                        mLastLockAudioSec = totalActiveSec;
+                        wantLockChirp = true;
+                    }
+                } else if (wasWarnedLow) {
+                    mAboveTargetSec += 1;
+                    if (mAboveTargetSec >= 2) {
+                        mAboveTargetSec = 0;
+                        if (mLastLockAudioSec == null || (totalActiveSec - (mLastLockAudioSec as Number)) >= 8) {
+                            mLastLockAudioSec = totalActiveSec;
+                            wantLockChirp = true;
+                        }
                     }
                 }
-                return IntervalAudio.CUE_NONE;
-            }
+            } else {
+                mAboveTargetSec = 0;
+                mAboveHighSec = 0;
+                mTooHighActive = false;
 
-            // Trusted HR >= 85% HRmax -> credit 1 effective second!
-            if (mBelowWorkSec > 0) {
-                mBelowWorkSec -= 1;
+                var elapsedInRep = WORK_DURATION_SEC - mWorkRemSec;
+                if (mReachedZoneThisRep) {
+                    // Already reached 85%+ on this rep -> warn if HR slips back below 85%
+                    mBelowWorkSec += 1;
+                    var deepDrop = (hrNow <= (mWorkLowBpm - 3));
+                    if (mBelowWorkSec >= 3 || (deepDrop && mBelowWorkSec >= 2)) {
+                        mBelowWorkWarnActive = true;
+                        if (mLastLowAlertSec == null || (totalActiveSec - (mLastLowAlertSec as Number)) >= 10) {
+                            wantTooLowCue = true;
+                        }
+                    }
+                } else {
+                    // Initial cardiac ramp: silent for 90s while running; warn if runner stops running or stalls > 90s
+                    if (!isRunningStride) {
+                        mNonRunRampSec += 1;
+                    } else {
+                        mNonRunRampSec = 0;
+                    }
+                    if (elapsedInRep > WORK_RAMP_GRACE_SEC || mNonRunRampSec >= 4) {
+                        mBelowWorkWarnActive = true;
+                        if (mLastLowAlertSec == null || (totalActiveSec - (mLastLowAlertSec as Number)) >= 12) {
+                            wantTooLowCue = true;
+                        }
+                    }
+                }
             }
-            mWorkRemSec -= 1;
-            mTotalZoneWorkSec += 1;
 
             if (mWorkRemSec <= 0) {
                 mWorkRemSec = 0;
@@ -559,8 +706,6 @@ class IntervalEngine {
                 return IntervalAudio.CUE_REST_START;
             }
 
-            // Update visual Too-High state BEFORE returning countdown pip so red banner clears immediately on ease!
-            var wantTooHighCue = false;
             if (hrNow > mWorkHighBpm) {
                 mAboveHighSec += 1;
                 if (mAboveHighSec >= 3) {
@@ -581,49 +726,49 @@ class IntervalEngine {
                 mLastHighAlertSec = totalActiveSec;
                 return IntervalAudio.CUE_TOO_HIGH;
             }
-            return IntervalAudio.CUE_NONE;
-        }
-
-        if (mState == ST_WORK_FROZEN) {
-            if (validHr == null) {
-                mAboveTargetSec = 0;
-                mFrozenTotalSec += 1;
-                return IntervalAudio.CUE_NONE;
+            if (wantLockChirp) {
+                return IntervalAudio.CUE_R2D2_LOCK_IN;
             }
-            var hrF = validHr as Number;
-            if (hrF >= mWorkLowBpm) {
-                mAboveTargetSec += 1;
-                // Require 2s sustained (or 1s at >= workLow + 2) to eliminate boundary ping-pong
-                if (mAboveTargetSec >= 2 || hrF >= (mWorkLowBpm + 2)) {
-                    mState = ST_WORK_RUNNING;
-                    mBelowWorkSec = 0;
-                    mAboveTargetSec = 0;
-                    mWorkRemSec -= 1;
-                    mTotalZoneWorkSec += 1;
-                    if (mWorkRemSec <= 0) {
-                        mWorkRemSec = 0;
-                        mCompletedReps = mRep;
-                        enterRestState();
-                        return IntervalAudio.CUE_REST_START;
-                    }
-                    if (mLastLockAudioSec == null || (totalActiveSec - (mLastLockAudioSec as Number)) >= 6) {
-                        mLastLockAudioSec = totalActiveSec;
-                        return IntervalAudio.CUE_R2D2_LOCK_IN;
-                    }
-                    return IntervalAudio.CUE_NONE;
-                }
-                return IntervalAudio.CUE_NONE;
-            }
-            mAboveTargetSec = 0;
-            mFrozenTotalSec += 1;
-            if (mLastLowAlertSec == null || (totalActiveSec - (mLastLowAlertSec as Number)) >= 10) {
+            if (wantTooLowCue) {
                 mLastLowAlertSec = totalActiveSec;
                 return IntervalAudio.CUE_TOO_LOW;
             }
             return IntervalAudio.CUE_NONE;
         }
 
-        // ST_REST: 3:00 active recovery / final cooldown
+        // 3. Frozen strictly due to external HRM strap signal dropout -> resume clock as soon as HRM returns
+        if (mState == ST_WORK_FROZEN) {
+            if (validHr == null) {
+                mFrozenTotalSec += 1;
+                return IntervalAudio.CUE_NONE;
+            }
+            mState = ST_WORK_RUNNING;
+            mHrLostActive = false;
+            var hrRes = validHr as Number;
+            mWorkRemSec -= 1;
+            if (hrRes >= mWorkLowBpm) {
+                mTotalZoneWorkSec += 1;
+                mBelowWorkWarnActive = false;
+                if (!mReachedZoneThisRep) {
+                    mReachedZoneThisRep = true;
+                    mLastLockAudioSec = totalActiveSec;
+                    if (mWorkRemSec > 0) {
+                        return IntervalAudio.CUE_R2D2_LOCK_IN;
+                    }
+                }
+            } else if (mReachedZoneThisRep) {
+                mBelowWorkWarnActive = true;
+            }
+            if (mWorkRemSec <= 0) {
+                mWorkRemSec = 0;
+                mCompletedReps = mRep;
+                enterRestState();
+                return IntervalAudio.CUE_REST_START;
+            }
+            return IntervalAudio.CUE_NONE;
+        }
+
+        // 4. ST_REST: 3:00 active recovery (CERG 60-70% HRmax; warns < 60% on Reps 1-3, free cooldown on Rep 4)
         mRestRemSec -= 1;
         if (mRestRemSec <= 0) {
             mRestRemSec = 0;
@@ -639,20 +784,17 @@ class IntervalEngine {
             }
             mRep += 1;
             mWorkRemSec = WORK_DURATION_SEC;
+            mReachedZoneThisRep = false;
+            mBelowWorkWarnActive = false;
             mAboveTargetSec = 0;
             mBelowWorkSec = 0;
+            mNonRunRampSec = 0;
+            mStrideConfirmSec = (validHr != null && isRunningStride) ? 1 : 0;
+            mState = ST_WAIT_STRIDE;
             mNeedFitLap = true;
-            // If HR is already >= 85% at end of uphill recovery, go straight into WORK (no 2s junk ramp lap!)
-            if (validHr != null && (validHr as Number) >= mWorkLowBpm) {
-                mState = ST_WORK_RUNNING;
-                mLastLockAudioSec = totalActiveSec;
-                return IntervalAudio.CUE_R2D2_LOCK_IN;
-            }
-            mState = ST_RAMP_UP;
             return IntervalAudio.CUE_NEXT_REP_GO;
         }
 
-        // Update visual low-rest flag BEFORE returning countdown pip; allow easy walking during Rep 4 cooldown
         var wantRestLowCue = false;
         if (mRep < TOTAL_REPS && validHr != null) {
             if ((validHr as Number) < mRestLowBpm) {
@@ -688,9 +830,12 @@ class IntervalEngine {
         mBelowRestSec = 0;
         mTooLowRestActive = false;
         mTooHighActive = false;
+        mBelowWorkWarnActive = false;
         mAboveHighSec = 0;
         mBelowWorkSec = 0;
         mAboveTargetSec = 0;
+        mStrideConfirmSec = 0;
+        mNonRunRampSec = 0;
         mLastLowAlertSec = null;
         mLastHighAlertSec = null;
         mNeedFitLap = true;
@@ -799,17 +944,18 @@ class IntervalEngine {
         altMeters as Float?,
         dist as Float,
         speedMps as Float?,
-        vamMps as Float
+        vamMps as Float,
+        emitMaxChirp as Boolean
     ) as Number {
         mHrLostActive = !hrTrusted;
         var cue = IntervalAudio.CUE_NONE;
 
-        // Evaluate single post-crest cardiac-lag chirp 5 seconds after reaching the top (once per climb!)
+        // Evaluate single post-crest cardiac-lag chirp 4s after cresting (~6-8s after last uphill stride, once per climb!)
         if (mPendingCrestChirp) {
             mPostCrestEvalSec += 1;
-            if (mPostCrestEvalSec >= 5) {
+            if (mPostCrestEvalSec >= 4) {
                 mPendingCrestChirp = false;
-                if (mSustainedPeakHr > mPreClimbBest15s && mSustainedPeakHr >= 120) {
+                if (emitMaxChirp && mSustainedPeakHr > mPreClimbBest15s && mSustainedPeakHr >= 120) {
                     mPreClimbBest15s = mSustainedPeakHr;
                     cue = (mSustainedPeakHr >= mMaxHr)
                         ? IntervalAudio.CUE_R2D2_LOCK_IN
@@ -1087,9 +1233,153 @@ class IntervalEngine {
         return (pendingCue == IntervalAudio.CUE_R2D2_LOCK_IN) ? pendingCue : IntervalAudio.CUE_CLIMB_START;
     }
 
+    // --- Hill Intervals Cumulative HIIT Mode (16:00 >= 80% HRmax + 25:00 >= 60% HRmax; Zero 4m Timer; Never Auto-Ends) ---
+
+    private function stepHillIntervals(
+        liveHr as Number?,
+        hrTrusted as Boolean,
+        altMeters as Float?,
+        dist as Float,
+        speedMps as Float?,
+        vamMps as Float,
+        totalActiveSec as Number
+    ) as Number {
+        var prevAttempted = mAttemptedClimbs;
+        var terrainCue = stepHillCalibration(hrTrusted, altMeters, dist, speedMps, vamMps, false);
+        if (mAttemptedClimbs > prevAttempted) {
+            // Fresh uphill climb began -> re-arm >= 80% R2-D2 zone confirmation for this hill repeat
+            mHillInZoneOnClimb = false;
+            mAboveTargetSec = 0;
+            mBelowWorkSec = 0;
+        }
+
+        if (!hrTrusted || liveHr == null || (liveHr as Number) <= 0) {
+            mHrLostActive = true;
+            mAboveTargetSec = 0;
+            mBelowWorkSec = 0;
+            mAboveHighSec = 0;
+            mBelowRestSec = 0;
+            mTooHighActive = false;
+            mTooLowRestActive = false;
+            return mHillGoalReached ? IntervalAudio.CUE_NONE : terrainCue;
+        }
+
+        var hrNow = liveHr as Number;
+        mHrLostActive = false;
+
+        if (hrNow >= mRestLowBpm) {
+            mTotalAbove60Sec += 1;
+            mWarmedAbove60 = true;
+        }
+        if (hrNow >= mHillWorkLowBpm) {
+            mTotalZoneWorkSec += 1;
+        }
+
+        // Redline > 95% HRmax overshoot guard (active across all terrain phases)
+        var highCue = IntervalAudio.CUE_NONE;
+        if (hrNow > mWorkHighBpm) {
+            mAboveHighSec += 1;
+            if (mAboveHighSec >= 3) {
+                mTooHighActive = true;
+                if (mLastHighAlertSec == null || (totalActiveSec - (mLastHighAlertSec as Number)) >= 10) {
+                    mLastHighAlertSec = totalActiveSec;
+                    highCue = IntervalAudio.CUE_TOO_HIGH;
+                }
+            }
+        } else {
+            mAboveHighSec = 0;
+            mTooHighActive = false;
+        }
+
+        // Dual cumulative goal completion (16:00 @ >= 80% AND 25:00 @ >= 60%) — fires ONCE, never auto-ends!
+        if (!mHillGoalReached
+            && mTotalZoneWorkSec >= HILL_TARGET_80_SEC
+            && mTotalAbove60Sec >= HILL_TARGET_60_SEC) {
+            mHillGoalReached = true;
+            mHill80Reached = true;
+            mTooLowRestActive = false;
+            mBelowWorkSec = 0;
+            mBelowRestSec = 0;
+            return IntervalAudio.CUE_WORKOUT_COMPLETE;
+        }
+
+        if (mHillGoalReached) {
+            mCooldownSec += 1;
+            mTooLowRestActive = false;
+            return highCue;
+        }
+
+        // Milestone cue when 16:00 @ >= 80% completes first while 25:00 @ >= 60% has remaining cruise minutes
+        if (!mHill80Reached && mTotalZoneWorkSec >= HILL_TARGET_80_SEC) {
+            mHill80Reached = true;
+            mHillInZoneOnClimb = true;
+            mBelowWorkSec = 0;
+            return IntervalAudio.CUE_REST_START;
+        }
+
+        if (highCue != IntervalAudio.CUE_NONE) {
+            return highCue;
+        }
+
+        // Terrain-aware >= 80% HRmax HIIT zone feedback (purely cumulative — no 4-minute stop timer!)
+        if (!mHill80Reached && hrNow >= mHillWorkLowBpm) {
+            mBelowWorkSec = 0;
+            mBelowRestSec = 0;
+            mTooLowRestActive = false;
+            if (!mHillInZoneOnClimb) {
+                mAboveTargetSec += 1;
+                if (mAboveTargetSec >= 2) {
+                    mHillInZoneOnClimb = true;
+                    mAboveTargetSec = 0;
+                    if (mLastLockAudioSec == null || (totalActiveSec - (mLastLockAudioSec as Number)) >= 6) {
+                        mLastLockAudioSec = totalActiveSec;
+                        return IntervalAudio.CUE_R2D2_LOCK_IN;
+                    }
+                }
+            }
+            return terrainCue;
+        }
+
+        if (!mHill80Reached && mCalState == CAL_ASCENDING && mHillInZoneOnClimb && hrNow < mHillWorkLowBpm) {
+            mAboveTargetSec = 0;
+            mBelowWorkSec += 1;
+            if (mBelowWorkSec >= 3) {
+                mHillInZoneOnClimb = false;
+                mBelowWorkSec = 0;
+                if (mLastLowAlertSec == null || (totalActiveSec - (mLastLowAlertSec as Number)) >= 10) {
+                    mLastLowAlertSec = totalActiveSec;
+                    return IntervalAudio.CUE_TOO_LOW;
+                }
+            }
+            return terrainCue;
+        }
+
+        if (mWarmedAbove60 && hrNow < mRestLowBpm) {
+            mAboveTargetSec = 0;
+            mBelowRestSec += 1;
+            if (mBelowRestSec >= 4) {
+                mTooLowRestActive = true;
+                if (mLastLowAlertSec == null || (totalActiveSec - (mLastLowAlertSec as Number)) >= 12) {
+                    mLastLowAlertSec = totalActiveSec;
+                    return IntervalAudio.CUE_TOO_LOW;
+                }
+            }
+            return terrainCue;
+        }
+
+        mAboveTargetSec = 0;
+        mBelowRestSec = 0;
+        mTooLowRestActive = false;
+        if (mCalState == CAL_DESCENDING || mCalState == CAL_BOTTOM) {
+            mHillInZoneOnClimb = false;
+            mBelowWorkSec = 0;
+        }
+        return terrainCue;
+    }
+
     // Credit an active hill if the runner hits Stop & Save right at the top before turning downhill!
     public function flushActiveClimbOnSave() as Void {
-        if (mMode != MODE_HILL_CAL) {
+        if (mMode != MODE_HILL_CAL && mMode != MODE_HILL_INTERVALS) {
             return;
         }
         if (mCalState == CAL_ASCENDING || mCalState == CAL_TOP) {
@@ -1215,6 +1505,10 @@ class IntervalEngine {
     public function mode() as Number { return mMode; }
     public function maxHr() as Number { return mMaxHr; }
     public function workLowBpm() as Number { return mWorkLowBpm; }
+    public function hillWorkLowBpm() as Number { return mHillWorkLowBpm; }
+    public function activeWorkLowBpm() as Number {
+        return (mMode == MODE_HILL_INTERVALS) ? mHillWorkLowBpm : mWorkLowBpm;
+    }
     public function workHighBpm() as Number { return mWorkHighBpm; }
     public function restLowBpm() as Number { return mRestLowBpm; }
 
@@ -1225,6 +1519,16 @@ class IntervalEngine {
     public function restRemainingSec() as Number { return mRestRemSec; }
     public function cooldownSec() as Number { return mCooldownSec; }
     public function totalZoneWorkSec() as Number { return mTotalZoneWorkSec; }
+    public function totalAbove60Sec() as Number { return mTotalAbove60Sec; }
+    public function totalAbove70Sec() as Number { return mTotalAbove60Sec; } // Alias
+    public function strideConfirmSec() as Number { return mStrideConfirmSec; }
+    public function isRunningGait() as Boolean { return mIsRunningGait; }
+    public function hasReachedZoneThisRep() as Boolean { return mReachedZoneThisRep; }
+    public function isBelowWorkWarnActive() as Boolean { return mBelowWorkWarnActive; }
+    public function isHill80Reached() as Boolean { return mHill80Reached; }
+    public function isHillGoalReached() as Boolean { return mHillGoalReached; }
+    public function isHillLaps85Reached() as Boolean { return mHill80Reached; } // Alias
+    public function isHillLapsGoalReached() as Boolean { return mHillGoalReached; } // Alias
     public function frozenTotalSec() as Number { return mFrozenTotalSec; }
     public function isTooHighActive() as Boolean { return mTooHighActive; }
     public function isTooLowRestActive() as Boolean { return mTooLowRestActive; }
@@ -1248,16 +1552,18 @@ class IntervalEngine {
         return (mBpmCount > 0) ? Fmt.round(mBpmSum / mBpmCount.toFloat()) : null;
     }
 
-    // Percentage aligned with ceil(85%/70%) and floor(95%) gates so screen NEVER contradicts zone status!
+    // Percentage aligned with exact integer ceil(85% / 80% / 60%) and floor(95%) gates so screen NEVER contradicts zone status!
     public function pctOfMax(hr as Number?) as Number? {
         if (hr == null || (hr as Number) <= 0 || mMaxHr <= 0) {
             return null;
         }
         var h = hr as Number;
-        var pct = Fmt.floorInt(((h.toFloat() * 100.0f) / mMaxHr.toFloat()) + 0.001f);
+        var pct = (h * 100) / mMaxHr;
+        var wLow = (mMode == MODE_HILL_INTERVALS) ? mHillWorkLowBpm : mWorkLowBpm;
+        var wLowPct = (mMode == MODE_HILL_INTERVALS) ? 80 : 85;
         if (h > mWorkHighBpm && pct <= 95) { return 96; }
-        if (h < mWorkLowBpm && pct >= 85) { return 84; }
-        if (h < mRestLowBpm && pct >= 70) { return 69; }
+        if (h < wLow && pct >= wLowPct) { return wLowPct - 1; }
+        if (h < mRestLowBpm && pct >= 60) { return 59; }
         return pct;
     }
 }

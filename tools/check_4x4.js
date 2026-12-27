@@ -103,10 +103,17 @@ if (/function\s+playToneSafe[\s\S]*?Attention\.playTone\(fallbackTone\)/.test(au
 //    FIT summaries written BEFORE stop(), stop() BEFORE captureSavedSummary(), OHR suppression, 48s cap, onInactive/onActive
 const sessSrc = codeOnly['FourByFourSession.mc'] || '';
 const appSrc = codeOnly['FourByFourApp.mc'] || '';
-if (/Activity\.SPORT_RUNNING/.test(sessSrc) && /Activity\.SUB_SPORT_GENERIC/.test(sessSrc) && /"Max HR Hill Cal"/.test(sessSrc)) {
-    pass('FourByFourSession.mc records SPORT_RUNNING + SUB_SPORT_GENERIC with <=15 char session name');
+const createSessFn = sessSrc.match(/function\s+createFitSession[\s\S]*?\n    \}/);
+const sessNames = createSessFn ? [...createSessFn[0].matchAll(/sessName\s*=\s*"([^"]+)"/g)].map(m => m[1]) : [];
+if (/Activity\.SPORT_RUNNING/.test(sessSrc)
+    && /Activity\.SUB_SPORT_GENERIC/.test(sessSrc)
+    && sessNames.includes('Norwegian 4x4')
+    && sessNames.includes('Max HR Hill Cal')
+    && sessNames.includes('Hill Intervals')
+    && sessNames.every(n => n.length <= 15)) {
+    pass(`FourByFourSession.mc records SPORT_RUNNING + SUB_SPORT_GENERIC with <=15 char session names (${sessNames.join(', ')})`);
 } else {
-    fail('FourByFourSession.mc missing SPORT_RUNNING or <=15 char session name');
+    fail('FourByFourSession.mc missing SPORT_RUNNING or <=15 char session names');
 }
 if (/Position\.CONFIGURATION_SAT_IQ/.test(sessSrc)
     && /function\s+disableGps\(\)[\s\S]*?mGpsQuality\s*=\s*Position\.QUALITY_NOT_AVAILABLE[\s\S]*?Position\.LOCATION_DISABLE\s*,\s*null/.test(sessSrc)) {

@@ -22,10 +22,11 @@ class FourByFourSession {
     public static const PHASE_PAUSED = 2;
     public static const PHASE_SAVED  = 3;
 
-    public static const PAGE_COCKPIT  = 0; // Page 1/3: Giant 4x4 Timer / Hill Cal Live HR + Ring + 3 Metrics
-    public static const PAGE_HR_TREND = 1; // Page 2/3: Full-Session HR Trend over Shaded 85-95% Target Band
-    public static const PAGE_RUN_ELEV = 2; // Page 3/3: Elevation Profile + Avg Pace, Cadence & Kcal
-    public static const PAGE_COUNT    = 3;
+    public static const PAGE_COCKPIT  = 0; // Page 1/4: Giant 4x4 Timer / Hill Cal Live HR + Gauge + 2-Column Split
+    public static const PAGE_HR_TREND = 1; // Page 2/4: Full-Session HR Trend over Shaded Target Band
+    public static const PAGE_STAMINA  = 2; // Page 3/4: Video-Game Stamina / RPM Gauge (DFA A1 + BR / MIN)
+    public static const PAGE_RUN_ELEV = 3; // Page 4/4: Shaded Elevation Profile + Overlaid Strain Curve
+    public static const PAGE_COUNT    = 4;
 
     public static const SUMMARY_HERO  = 0; // Saved Page 1/3: 4x4 Effective Work / Calibrated Max HR + Zones
     public static const SUMMARY_CHART = 1; // Saved Page 2/3: Full HR Band Curve + Time / Pace / Kcal / Recovery
@@ -52,8 +53,10 @@ class FourByFourSession {
 
     public var hrm as HrmManager;
     public var engine as IntervalEngine;
+    public var stamina as StaminaEngine;
     public var hrSeries as FullSeriesBuffer;
     public var elevSeries as FullSeriesBuffer;
+    public var strainSeries as FullSeriesBuffer;
 
     private var mUiTimer as Timer.Timer;
     private var mPostSaveTimer as Timer.Timer;
@@ -132,8 +135,10 @@ class FourByFourSession {
     public function initialize() {
         hrm = new HrmManager();
         engine = new IntervalEngine();
+        stamina = new StaminaEngine();
         hrSeries = new FullSeriesBuffer();
         elevSeries = new FullSeriesBuffer();
+        strainSeries = new FullSeriesBuffer();
         mUiTimer = new Timer.Timer();
         mPostSaveTimer = new Timer.Timer();
         loadPreferences();
@@ -172,7 +177,7 @@ class FourByFourSession {
             mIsCalibratedMaxHr = true;
         }
         var md = readStorageSafe("f4x4Mode");
-        if (md instanceof Number && ((md as Number) == IntervalEngine.MODE_4X4 || (md as Number) == IntervalEngine.MODE_HILL_CAL)) {
+        if (md instanceof Number && (md as Number) >= 0 && (md as Number) < IntervalEngine.MODE_COUNT) {
             mMode = md as Number;
         }
         var am = readStorageSafe("f4x4AudioMode");
@@ -593,7 +598,9 @@ class FourByFourSession {
             if ((hrData has :heartBeatIntervals) && hrData.heartBeatIntervals != null) {
                 var bbi = hrData.heartBeatIntervals;
                 if (bbi.size() > 0) {
-                    engine.onRrIntervals(bbi, System.getTimer());
+                    var tRr = System.getTimer();
+                    engine.onRrIntervals(bbi, tRr);
+                    stamina.onRrIntervals(bbi, true, tRr);
                 }
             }
         }
@@ -736,6 +743,8 @@ class FourByFourSession {
             }
             if (actInfo.currentCadence != null) {
                 mLiveCadence = actInfo.currentCadence as Number;
+            } else {
+                mLiveCadence = null;
             }
             if (actInfo.calories != null) {
                 mLiveCalories = actInfo.calories as Number;
@@ -758,6 +767,7 @@ class FourByFourSession {
             var liveHr = effectiveHeartRateAt(nowMs);
             var strapRef = hrTrusted ? hrm.strapBpm() : null;
 
+            engine.setGaitTelemetry(hrm.strapWalkingFlag(nowMs), mLiveCadence);
             var engCue = engine.onActiveSecondTick(
                 liveHr,
                 strapRef,
@@ -781,9 +791,20 @@ class FourByFourSession {
                 IntervalAudio.playCue(finalCue, mAudioMode);
             }
 
+            var sysResp = null as Number?;
+            try {
+                var ami = ActivityMonitor.getInfo();
+                if (ami != null && (ami has :respirationRate) && ami.respirationRate != null) {
+                    sysResp = ami.respirationRate as Number;
+                }
+            } catch (eResp) {
+            }
+            stamina.onSecondTick(nowMs, true, hrTrusted, sysResp);
+
             hrSeries.pushSecond(liveHr);
             var elevFt = (mLiveAltM != null) ? Fmt.round((mLiveAltM as Float) * 3.28084f) : null;
             elevSeries.pushSecond(elevFt);
+            strainSeries.pushSecond(stamina.strainPct());
             writeRecordAndSessionFitFields(liveHr);
 
             if (autoSavingNow) {
@@ -884,6 +905,7 @@ class FourByFourSession {
         mOnboardSuppressionBlocked = false;
         mHrJumpGraceUntilMs = System.getTimer() + 6000;
         engine.clearRrState();
+        stamina.onPause();
         hrm.reconnectNow(withHaptic);
     }
 
@@ -907,6 +929,8 @@ class FourByFourSession {
 
         hrSeries.reset();
         elevSeries.reset();
+        strainSeries.reset();
+        stamina.reset();
         engine.reset(mMode, mMaxHr);
 
         createFitSession();
@@ -929,7 +953,12 @@ class FourByFourSession {
         clearFitHandles();
         try {
             // Keep session :name <= 15 chars per Connect IQ ActivityRecording SDK guideline
-            var sessName = (mMode == IntervalEngine.MODE_HILL_CAL) ? "Max HR Hill Cal" : "Norwegian 4x4";
+            var sessName = "Norwegian 4x4";
+            if (mMode == IntervalEngine.MODE_HILL_CAL) {
+                sessName = "Max HR Hill Cal";
+            } else if (mMode == IntervalEngine.MODE_HILL_INTERVALS) {
+                sessName = "Hill Intervals";
+            }
             var fitOpts = {
                 :name => sessName,
                 :sport => Activity.SPORT_RUNNING,
@@ -1069,6 +1098,7 @@ class FourByFourSession {
         }
         mPhase = PHASE_PAUSED;
         engine.onSessionPause();
+        stamina.onPause();
         hrm.setSessionPaused(true);
         unregisterBeatIntervalListener();
         IntervalAudio.playCue(IntervalAudio.CUE_PAUSE, mAudioMode);
@@ -1241,6 +1271,9 @@ class FourByFourSession {
             :mode => mMode,
             :durationSec => durSec,
             :zoneWorkSec => engine.totalZoneWorkSec(),
+            :above60Sec => engine.totalAbove60Sec(),
+            :above70Sec => engine.totalAbove60Sec(),
+            :hillGoalDone => engine.isHillGoalReached(),
             :completedReps => engine.completedReps(),
             :distM => distM,
             :avgSpeedMps => avgSpd,
@@ -1290,6 +1323,8 @@ class FourByFourSession {
         resetKeepAwakeWindow();
         hrSeries.reset();
         elevSeries.reset();
+        strainSeries.reset();
+        stamina.reset();
         engine.reset(mMode, mMaxHr);
         hrm.resetForLobby();
         unregisterBeatIntervalListener();
@@ -1314,6 +1349,8 @@ class FourByFourSession {
         resetKeepAwakeWindow();
         hrSeries.reset();
         elevSeries.reset();
+        strainSeries.reset();
+        stamina.reset();
         engine.reset(mMode, mMaxHr);
         hrm.resetForLobby();
         startAppServices();

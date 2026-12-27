@@ -1,0 +1,23 @@
+========================================================================================================
+GARMIN HRM 4x4 — ENGINEERING & VALIDATION LOG (2026-12-27)
+========================================================================================================
+
+1. REAL-TIME DFA ALPHA-1 + RESPIRATION VIDEO-GAME STAMINA GAUGE & TERRAIN-STRAIN OVERLAY
+--------------------------------------------------------------------------------------------------------
+- Added `source/StaminaEngine.mc` implementing rolling 120-second O(N) Peng / Rogers-Gronwald DFA Alpha-1
+  (`n = 4..16` forward + reverse linear box detrending with 2-pass odd-reflected Bartlett zero-phase
+  macro-detrending and pre-allocated 64-bit `Double` prefix sums) fused with unmodified native Garmin
+  Firstbeat `ActivityMonitor.Info.respirationRate`.
+- Added **Page 3 (`PAGE_STAMINA`)** in `FourByFourSession.mc` & `FourByFourView.mc`:
+  - 4-State Wall Detector Banner (`ALL-DAY CRUISE`, `PACE/CLIMB SURGE`, `HEAT · DRIFT`, `REDLINE · WALL`,
+    plus honest `SYNC R-R · XX/60`, `SIGNAL NOISY`, and `STRAP REQUIRED` gates).
+  - Giant `104 px` Bold `STAMINA %` hero + 12-segment video-game armor/RPM bar (`VT2` & `VT1` ticks) +
+    2-column `76 px` Bold `DFA A1` | `BR / MIN` split (`>= 26 px` Bold hard floor preserved everywhere).
+- Upgraded **Page 4 (`PAGE_RUN_ELEV`)** to **`ELEV & STRAIN`**:
+  - Overlays the full-session `0..100%` Rising Cardiopulmonary Strain curve (`strainSeries`) and `VT1` /
+    `Wall` reference hairlines directly over the shaded Elevation silhouette (`ELEV +grade%` | `STRAIN XX%`),
+    preserving `GAIN · FT` | `MILES` below.
+- Verification:
+  - FR965 Simulator Unit Tests: **16/16 PASS** (`failed=0, errors=0`).
+  - Static & Binary Audit (`node tools/check_4x4.js`): **32/32 PASS**.
+  - Updated `docs/GARMIN_DESIGN_UI_UX_BIBLE.md` and `docs/GARMIN_ENGINEERING_BIBLE.md` to `Version: 1.03`.

@@ -89,6 +89,8 @@ class HrmManager {
     private var mLastScanStopMs as Number? = null;
 
     private var mRunningDynamics as AntPlus.RunningDynamics? = null;
+    private var mRdWalkingFlag as Boolean? = null;
+    private var mLastRdFlagMs as Number? = null;
     private var mSavedBleName as String? = null;
     private var mPendingBleName as String? = null;
     private var mSavedAntId as Number = 0;
@@ -291,11 +293,12 @@ class HrmManager {
     }
 
     private function syncRunningDynamics() as Void {
-        var shouldRunAnt = mRadioActive
-            && !(mState == STATE_CONNECTED && mProtocol.equals("BLE"));
-
-        if (!shouldRunAnt) {
+        // Keep AntPlus.RunningDynamics listener active whenever radio services are running so HRM 600's
+        // ANT+ flight-phase detector (RunningDynamicsData.walkingFlag) streams even when HR is over BLE Open Mode.
+        if (!mRadioActive) {
             mRunningDynamics = null;
+            mRdWalkingFlag = null;
+            mLastRdFlagMs = null;
             return;
         }
         if (mRunningDynamics != null) {
@@ -349,6 +352,8 @@ class HrmManager {
         mPendingNativeReenable = false;
         mPendingEvent = EVT_NONE;
         mPendingBleName = null;
+        mRdWalkingFlag = null;
+        mLastRdFlagMs = null;
     }
 
     public function resetForLobby() as Void {
@@ -611,6 +616,15 @@ class HrmManager {
                 var devNum = (ds.deviceNumber != null) ? (ds.deviceNumber as Number) : 0;
                 // If user has a locked saved ANT+ strap ID, ignore unrelated nearby ANT+ RD pods
                 if (mSavedAntId > 0 && devNum > 0 && devNum != mSavedAntId) {
+                    return;
+                }
+                var rdData = rd.getRunningDynamics();
+                if (rdData != null && (rdData has :walkingFlag) && rdData.walkingFlag != null) {
+                    mRdWalkingFlag = rdData.walkingFlag as Boolean;
+                    mLastRdFlagMs = nowMs;
+                }
+                // Preserve existing BLE HR lock without protocol-flipping; use ANT+ RD for HR lock if not already BLE-locked
+                if (mState == STATE_CONNECTED && mProtocol.equals("BLE")) {
                     return;
                 }
                 if (hasFreshNativeHr(nowMs)) {
@@ -876,6 +890,14 @@ class HrmManager {
     public function isConnected() as Boolean { return mState == STATE_CONNECTED; }
     public function strapBpm() as Number? { return (mState == STATE_CONNECTED) ? mStrapBpm : null; }
     public function protocol() as String { return mProtocol; }
+
+    // Returns HRM 600 ANT+ RunningDynamicsData.walkingFlag (true = walking, false = running) when fresh <= 5s.
+    public function strapWalkingFlag(nowMs as Number) as Boolean? {
+        if (mRdWalkingFlag != null && mLastRdFlagMs != null && Fmt.elapsedMs(nowMs, mLastRdFlagMs) <= 5000) {
+            return mRdWalkingFlag;
+        }
+        return null;
+    }
 
     public function displayStrapTitle() as String {
         var label = "HRM";

@@ -35,6 +35,7 @@ module IntervalAudio {
     const CUE_HRM_DROPPED      = 14; // External HRM 600 dropped mid-run
     const CUE_HRM_RECONNECTED  = 15; // External HRM 600 recovered mid-run
     const CUE_GATE_BLOCKED     = 16; // Pre-start HRM/GPS gate blocked
+    const CUE_INTERVAL_START   = 17; // Running stride confirmed (4s) -> 4:00 interval clock started!
 
     var mVibeBusyUntilMs as Number? = null;
 
@@ -216,6 +217,17 @@ module IntervalAudio {
                 new Attention.VibeProfile(0, 110),
                 new Attention.VibeProfile(95, 130)
             ], 420);
+        } else if (cue == CUE_INTERVAL_START) {
+            // Crisp stopwatch-start double chirp when running stride starts the 4:00 interval timer
+            playToneSafe(canTone, useCustom, [
+                new Attention.ToneProfile(2750, 75),
+                new Attention.ToneProfile(3650, 115)
+            ] as Array<Attention.ToneProfile>, Attention.TONE_INTERVAL_ALERT);
+            playVibeSafe(canVibe, [
+                new Attention.VibeProfile(95, 95),
+                new Attention.VibeProfile(0, 110),
+                new Attention.VibeProfile(95, 125)
+            ], 380);
         }
     }
 

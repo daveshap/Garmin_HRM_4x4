@@ -490,9 +490,12 @@ class FourByFourPauseMenuDelegate extends WatchUi.Menu2InputDelegate {
             mSession.toggleKeepAwake();
             item.setSubLabel(mSession.keepAwakeEnabled() ? "Max Awake" : "Standard");
         } else if (id == :discard) {
-            var prompt = (mSession.mode() == IntervalEngine.MODE_HILL_CAL)
+            var md = mSession.mode();
+            var prompt = (md == IntervalEngine.MODE_HILL_CAL)
                 ? "Discard hill test?"
-                : (WatchUi.loadResource(Rez.Strings.ConfirmDiscard) as String);
+                : ((md == IntervalEngine.MODE_HILL_INTERVALS)
+                    ? "Discard hill intervals?"
+                    : (WatchUi.loadResource(Rez.Strings.ConfirmDiscard) as String));
             // switchToView replaces Pause Menu2 cleanly so Confirmation's auto-pop needs zero manual popView!
             WatchUi.switchToView(
                 new WatchUi.Confirmation(prompt),
